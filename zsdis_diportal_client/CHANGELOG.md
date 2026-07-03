@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.0.9] - 2026-07-03
+
+### Added
+- **`randomise_run_minute` config toggle** (default `true`) — when `true`, the daily fetch fires at a random minute in `[1, 59]` within the target hour (introduced in 0.0.8).  Set to `false` to restore the original `HH:00` behaviour for strict scheduling needs.
+
+---
+
+## [0.0.8] - 2026-07-03
+
+### Changed
+- **Randomised default update hour** — when `update_hour` is left at its default value (`7`), the add-on now picks a random hour in the range 4–12 (inclusive) once per process start.  This prevents different installations from all hitting the portal simultaneously and reduces the chance of bot-detection on the portal side.
+- **Randomised run minute** — daily fetches no longer fire exactly on the hour (`HH:00`).  Each sleep cycle picks a random minute in `[1, 59]`, so the actual trigger time varies (e.g. `07:23`, `07:47`, …) and does not form a predictable pattern.  The chosen minute is logged for transparency.
+
+---
+
 ## [0.0.7] - 2026-07-01
 
 ### Fixed

@@ -1,5 +1,5 @@
 name: "ZSDIS Diportal Client"
-version: "0.0.7"
+version: "0.0.9"
 slug: "zsdis_diportal_client"
 description: "Fetches daily energy consumption from ZSDIS diportal.sk and integrates with the HA Energy Dashboard"
 url: "https://github.com/matusk/ha-addon-zsdis-diportal-client"
@@ -26,7 +26,14 @@ options:
   hdo_water_heater: ""
   tariff_high_rate: 0.18
   tariff_low_rate: 0.12
+  # Default value (7) is overridden at runtime by a random hour in [4, 12]
+  # so different installations do not all hit the portal at the same time.
+  # Set explicitly to pin a specific hour.
   update_hour: 7
+  # When true (default), the daily fetch fires at a random minute in [1, 59]
+  # within the target hour to avoid predictable request patterns.
+  # Set to false to fire exactly on HH:00.
+  randomise_run_minute: true
   historical_import: true
   historical_start_date: "2024-01-01"
   force_reimport: false
@@ -44,6 +51,7 @@ schema:
   tariff_high_rate: "float"
   tariff_low_rate: "float"
   update_hour: "int"
+  randomise_run_minute: "bool"
   historical_import: "bool"
   historical_start_date: "str?"
   force_reimport: "bool"

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """
 ZSDIS Diportal Client — main entry point.
-Runs once per day at configured hour, fetches previous day's data,
-publishes to HA, and backfills historical records on first run.
+
+Runs once per day at a configured (or randomly chosen) hour and a
+randomised minute within that hour, fetches the previous day's data,
+publishes it to Home Assistant, and back-fills historical records on
+first run.
 """
 
 import asyncio
@@ -28,6 +31,10 @@ CONFIG_PATH = Path(os.environ.get('CONFIG_PATH', '/data/options.json'))
 
 # ─── Config ──────────────────────────────────────────────────────────────────
 
+# Randomised once per process start so config reloads don't re-roll the hour.
+_DEFAULT_UPDATE_HOUR: int = random.randint(4, 12)
+
+
 def load_config() -> dict:
     defaults = {
         'cookie_string': '',
@@ -40,11 +47,12 @@ def load_config() -> dict:
         'hdo_water_heater': '',
         'tariff_high_rate': 0.18,
         'tariff_low_rate': 0.12,
-        'update_hour': 7,
+        'update_hour': _DEFAULT_UPDATE_HOUR,
         'historical_start_date': '2024-01-01',
         'historical_import': True,
         'force_reimport': False,
         'log_level': 'info',
+        'randomise_run_minute': True,
     }
     if CONFIG_PATH.exists():
         try:
@@ -73,25 +81,54 @@ def save_state(state: dict):
 
 # ─── Scheduling ───────────────────────────────────────────────────────────────
 
-async def sleep_until_next_run(target_hour: int, client, keep_alive: bool = False):
-    """Sleep until the next occurrence of target_hour:00.
-    If keep_alive is True, pings the portal at random intervals to prevent session expiry.
-    When 2Captcha is configured, keep_alive is not needed as the session can be renewed automatically.
+async def sleep_until_next_run(
+    target_hour: int,
+    client,
+    keep_alive: bool = False,
+    randomise_minute: bool = True,
+) -> None:
     """
+    Sleep until the next occurrence of *target_hour* at a configurable minute.
+
+    Parameters
+    ----------
+    target_hour:
+        Hour of day (0-23) at which the daily fetch should run.
+    client:
+        Authenticated :class:`ZSDISClient` instance used for keep-alive pings.
+    keep_alive:
+        When *True*, pings the portal every 20–40 minutes during the sleep
+        to prevent session expiry.  Not needed when 2Captcha is configured
+        because the session is renewed automatically at the start of each run.
+    randomise_minute:
+        When *True* (default), the fetch fires at a random minute in ``[1, 59]``
+        within the target hour, re-picked each cycle.  This spreads requests
+        across the hour so that multiple installations do not hit the portal
+        simultaneously and the pattern is harder to fingerprint.
+        When *False*, the fetch fires exactly on the hour (``HH:00``).
+    """
+    if randomise_minute:
+        run_minute = random.randint(1, 59)
+        minute_label = f":{run_minute:02d} (randomised)"
+    else:
+        run_minute = 0
+        minute_label = ":00 (exact)"
     now = datetime.now()
-    next_run = now.replace(hour=target_hour, minute=0, second=0, microsecond=0)
+    next_run = now.replace(hour=target_hour, minute=run_minute, second=0, microsecond=0)
     if next_run <= now:
         next_run += timedelta(days=1)
 
     total_wait = (next_run - now).total_seconds()
-    logger.info(f"Next data fetch at {next_run.strftime('%Y-%m-%d %H:%M:%S')} (in {total_wait/3600:.1f}h)")
+    logger.info(
+        f"Next data fetch at {next_run.strftime('%Y-%m-%d %H:%M:%S')} "
+        f"(in {total_wait/3600:.1f}h, minute {minute_label})"
+    )
 
     if not keep_alive:
-        # Simple sleep — session will be re-authenticated at the start of the next run
         await asyncio.sleep(total_wait)
         return
 
-    # Keep-alive mode: ping the portal at random intervals to maintain the session
+    # Keep-alive mode: ping the portal at random intervals to maintain the session.
     while True:
         now = datetime.now()
         wait_seconds = (next_run - now).total_seconds()
@@ -99,7 +136,6 @@ async def sleep_until_next_run(target_hour: int, client, keep_alive: bool = Fals
         if wait_seconds <= 0:
             break
 
-        # Randomize ping interval between 20 and 40 minutes to avoid regular polling patterns
         ping_interval = random.randint(1200, 2400)
 
         if wait_seconds > ping_interval:
@@ -325,8 +361,9 @@ async def main():
     logging.getLogger().setLevel(getattr(logging, log_level, logging.INFO))
 
     cookie_string = config.get('cookie_string', '')
-    update_hour = int(config.get('update_hour', 7))
+    update_hour = int(config.get('update_hour', _DEFAULT_UPDATE_HOUR))
     keep_alive_ping = bool(config.get('keep_alive_ping', False))
+    randomise_run_minute = bool(config.get('randomise_run_minute', True))
 
     try:
         from zsdis_client import ZSDISClient
@@ -438,11 +475,20 @@ async def main():
                 break
             current += timedelta(days=1)
 
-    # ── Main loop: run once daily at update_hour ──
-    logger.info(f"Init complete. Running daily at {update_hour:02d}:00")
+    # ── Main loop: run once daily at update_hour (configurable minute) ──
+    minute_mode = "randomised (1–59)" if randomise_run_minute else "exact (:00)"
+    logger.info(
+        f"Init complete. Running daily at {update_hour:02d}:XX — "
+        f"minute mode: {minute_mode}"
+    )
 
     while True:
-        await sleep_until_next_run(update_hour, client, keep_alive=keep_alive_ping)
+        await sleep_until_next_run(
+            update_hour,
+            client,
+            keep_alive=keep_alive_ping,
+            randomise_minute=randomise_run_minute,
+        )
 
         logger.info("=" * 40)
         logger.info(f"Daily run — {datetime.now().strftime('%Y-%m-%d %H:%M')}")
