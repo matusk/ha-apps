@@ -25,14 +25,44 @@ STATISTIC_CONFIG = {
     'total_kwh': {
         'statistic_id': 'zsdis_diportal:consumption_total',
         'name': 'ZSDIS Consumption Total',
+        'unit': 'kWh',
+        'unit_class': 'energy',
+        'precision': 3,
     },
     'vt_kwh': {
         'statistic_id': 'zsdis_diportal:consumption_vt',
         'name': 'ZSDIS Consumption VT (High Tariff)',
+        'unit': 'kWh',
+        'unit_class': 'energy',
+        'precision': 3,
     },
     'nt_kwh': {
         'statistic_id': 'zsdis_diportal:consumption_nt',
         'name': 'ZSDIS Consumption NT (Low Tariff)',
+        'unit': 'kWh',
+        'unit_class': 'energy',
+        'precision': 3,
+    },
+    'cost_total': {
+        'statistic_id': 'zsdis_diportal:cost_total',
+        'name': 'ZSDIS Cost Total',
+        'unit': 'EUR',
+        'unit_class': None,
+        'precision': 4,
+    },
+    'cost_vt': {
+        'statistic_id': 'zsdis_diportal:cost_vt',
+        'name': 'ZSDIS Cost VT (High Tariff)',
+        'unit': 'EUR',
+        'unit_class': None,
+        'precision': 4,
+    },
+    'cost_nt': {
+        'statistic_id': 'zsdis_diportal:cost_nt',
+        'name': 'ZSDIS Cost NT (Low Tariff)',
+        'unit': 'EUR',
+        'unit_class': None,
+        'precision': 4,
     },
 }
 
@@ -100,10 +130,47 @@ def _parse_stat_start_utc(raw_start) -> Optional[datetime]:
     return None
 
 
+def _compute_record_value(record: dict, field: str, high_rate: float, low_rate: float) -> float:
+    """Compute a daily fallback value when 15-minute intervals are absent."""
+    if field == 'cost_vt':
+        return float(record.get('vt_kwh', 0) or 0) * high_rate
+    if field == 'cost_nt':
+        return float(record.get('nt_kwh', 0) or 0) * low_rate
+    if field == 'cost_total':
+        return (
+            float(record.get('vt_kwh', 0) or 0) * high_rate
+            + float(record.get('nt_kwh', 0) or 0) * low_rate
+        )
+    return float(record.get(field, 0) or 0)
+
+
+def _compute_interval_value(
+    kwh: float,
+    is_nt: bool,
+    field: str,
+    high_rate: float,
+    low_rate: float,
+) -> float:
+    """Compute a single 15-minute interval contribution for energy or cost stats."""
+    if field == 'vt_kwh':
+        return 0.0 if is_nt else kwh
+    if field == 'nt_kwh':
+        return kwh if is_nt else 0.0
+    if field == 'cost_vt':
+        return 0.0 if is_nt else kwh * high_rate
+    if field == 'cost_nt':
+        return kwh * low_rate if is_nt else 0.0
+    if field == 'cost_total':
+        return kwh * (low_rate if is_nt else high_rate)
+    return kwh
+
+
 def _build_hourly_stats(
     daily_records: list[dict],
     field: str,
     base_sum: float = 0.0,
+    tariff_high_rate: float = 0.0,
+    tariff_low_rate: float = 0.0,
 ) -> list[dict]:
     """
     Build chronological hourly recorder statistics in UTC from daily records.
@@ -111,26 +178,24 @@ def _build_hourly_stats(
     Aggregates 15-minute intervals into UTC hour buckets so DST transitions
     never create duplicate timestamps.
     """
+    precision = STATISTIC_CONFIG.get(field, {}).get('precision', 3)
     utc_hourly_sums: dict[datetime, float] = {}
 
     for record in sorted(daily_records, key=lambda r: r['date']):
         date_str = record['date']
         intervals = record.get('intervals')
         if not intervals:
-            kwh = float(record.get(field, 0) or 0)
+            val = _compute_record_value(record, field, tariff_high_rate, tariff_low_rate)
             utc_start = _day_start_utc(date_str)
-            utc_hourly_sums[utc_start] = utc_hourly_sums.get(utc_start, 0.0) + kwh
+            utc_hourly_sums[utc_start] = utc_hourly_sums.get(utc_start, 0.0) + val
             continue
 
         for iv in intervals:
             kwh = float(iv.get('kwh', 0) or 0)
             is_nt = bool(iv.get('is_nt', False))
-            if field == 'vt_kwh' and is_nt:
-                val = 0.0
-            elif field == 'nt_kwh' and not is_nt:
-                val = 0.0
-            else:
-                val = kwh
+            val = _compute_interval_value(
+                kwh, is_nt, field, tariff_high_rate, tariff_low_rate
+            )
 
             time_str = iv.get('measuredAt') or '00:00:00'
             try:
@@ -148,8 +213,8 @@ def _build_hourly_stats(
         cumulative += val
         stats.append({
             'start': utc_start.isoformat(),
-            'sum': round(cumulative, 3),
-            'state': round(val, 3),
+            'sum': round(cumulative, precision),
+            'state': round(val, precision),
         })
     return stats
 
@@ -490,6 +555,7 @@ class HomeAssistantIntegration:
                     'nt_cost': round(nt_kwh * tariff_low_rate, 4),
                     'data_date': date_str,
                     'last_update': ts,
+                    'statistic_id': STATISTIC_CONFIG['cost_total']['statistic_id'],
                 },
             ),
             (
@@ -563,8 +629,8 @@ class HomeAssistantIntegration:
             'statistic_id': cfg['statistic_id'],
             'name': cfg['name'],
             'source': 'zsdis_diportal',
-            'unit_of_measurement': 'kWh',
-            'unit_class': 'energy',
+            'unit_of_measurement': cfg['unit'],
+            'unit_class': cfg['unit_class'],
             'mean_type': 0,
             'has_sum': True,
         }
@@ -646,7 +712,12 @@ class HomeAssistantIntegration:
                 all_ok = False
         return all_ok, msg_id
 
-    async def import_day_statistics(self, day_record: dict) -> bool:
+    async def import_day_statistics(
+        self,
+        day_record: dict,
+        tariff_high_rate: float = 0.0,
+        tariff_low_rate: float = 0.0,
+    ) -> bool:
         """
         Import a single day's data into HA external statistics, continuing
         the running cumulative sum from before that day.
@@ -654,12 +725,19 @@ class HomeAssistantIntegration:
         if not day_record or not self.token:
             return False
 
-        return await self.import_historical_statistics([day_record], reset_sums=False)
+        return await self.import_historical_statistics(
+            [day_record],
+            reset_sums=False,
+            tariff_high_rate=tariff_high_rate,
+            tariff_low_rate=tariff_low_rate,
+        )
 
     async def import_historical_statistics(
         self,
         daily_records: list[dict],
         reset_sums: bool = True,
+        tariff_high_rate: float = 0.0,
+        tariff_low_rate: float = 0.0,
     ) -> bool:
         """
         Import one or more days into HA external recorder statistics.
@@ -698,8 +776,16 @@ class HomeAssistantIntegration:
 
                 for field, cfg in STATISTIC_CONFIG.items():
                     sid = cfg['statistic_id']
+                    unit = cfg['unit']
+                    precision = cfg['precision']
                     base_sum = base_sums.get(sid, 0.0)
-                    stats = _build_hourly_stats(sorted_records, field, base_sum=base_sum)
+                    stats = _build_hourly_stats(
+                        sorted_records,
+                        field,
+                        base_sum=base_sum,
+                        tariff_high_rate=tariff_high_rate,
+                        tariff_low_rate=tariff_low_rate,
+                    )
                     metadata = self._build_metadata(field)
 
                     ok, msg_id = await self._send_stats_chunked(
@@ -709,10 +795,10 @@ class HomeAssistantIntegration:
                         all_ok = False
                     elif stats:
                         end_sum = stats[-1]['sum']
-                        delta = round(end_sum - base_sum, 3)
+                        delta = round(end_sum - base_sum, precision)
                         logger.info(
-                            f"  Stats updated: {sid} +{delta:.3f} kWh "
-                            f"({len(stats)} hourly entries, running total: {end_sum:.3f} kWh)"
+                            f"  Stats updated: {sid} +{delta:.{precision}f} {unit} "
+                            f"({len(stats)} hourly entries, running total: {end_sum:.{precision}f} {unit})"
                         )
 
         except Exception as e:

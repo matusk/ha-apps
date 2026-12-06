@@ -260,7 +260,11 @@ async def fetch_and_publish_day(
     )
 
     if ok:
-        stat_ok = await ha.import_day_statistics(data)
+        stat_ok = await ha.import_day_statistics(
+            data,
+            tariff_high_rate=high_rate,
+            tariff_low_rate=low_rate,
+        )
         if not stat_ok:
             logger.warning(
                 f"Statistics import failed for {target_date} — Energy Dashboard may lag"
@@ -327,6 +331,9 @@ async def run_historical_import(
     imported_any = False
     had_error = False
 
+    high_rate = float(config['tariff_high_rate'])
+    low_rate = float(config['tariff_low_rate'])
+
     while current <= yesterday:
         batch_end = min(current + timedelta(days=29), yesterday)
         batch_num += 1
@@ -337,6 +344,8 @@ async def run_historical_import(
             ok = await ha.import_historical_statistics(
                 records,
                 reset_sums=is_fresh_start,
+                tariff_high_rate=high_rate,
+                tariff_low_rate=low_rate,
             )
             if not ok:
                 logger.error(

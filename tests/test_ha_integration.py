@@ -34,10 +34,55 @@ def test_build_metadata_uses_external_stats_and_ha_2026_11_fields():
     meta = ha._build_metadata("total_kwh")
     assert meta["statistic_id"] == "zsdis_diportal:consumption_total"
     assert meta["source"] == "zsdis_diportal"
+    assert meta["unit_of_measurement"] == "kWh"
     assert meta["unit_class"] == "energy"
     assert meta["mean_type"] == 0
     assert meta["has_sum"] is True
     assert "has_mean" not in meta
+
+    cost_meta = ha._build_metadata("cost_vt")
+    assert cost_meta["statistic_id"] == "zsdis_diportal:cost_vt"
+    assert cost_meta["source"] == "zsdis_diportal"
+    assert cost_meta["unit_of_measurement"] == "EUR"
+    assert cost_meta["unit_class"] is None
+    assert cost_meta["mean_type"] == 0
+    assert cost_meta["has_sum"] is True
+
+
+def test_build_hourly_stats_cost_calculation():
+    record = {
+        "date": "2026-06-24",
+        "total_kwh": 3.0,
+        "vt_kwh": 2.0,
+        "nt_kwh": 1.0,
+        "intervals": [
+            {"measuredAt": "00:00:00", "kwh": 1.0, "is_nt": True},
+            {"measuredAt": "09:00:00", "kwh": 2.0, "is_nt": False},
+        ],
+    }
+    cost_vt = _build_hourly_stats(
+        [record], "cost_vt", base_sum=0.5, tariff_high_rate=0.18, tariff_low_rate=0.12
+    )
+    assert cost_vt == [
+        {"start": "2026-06-23T22:00:00+00:00", "sum": 0.5, "state": 0.0},
+        {"start": "2026-06-24T07:00:00+00:00", "sum": 0.86, "state": 0.36},
+    ]
+
+    cost_nt = _build_hourly_stats(
+        [record], "cost_nt", base_sum=0.0, tariff_high_rate=0.18, tariff_low_rate=0.12
+    )
+    assert cost_nt == [
+        {"start": "2026-06-23T22:00:00+00:00", "sum": 0.12, "state": 0.12},
+        {"start": "2026-06-24T07:00:00+00:00", "sum": 0.12, "state": 0.0},
+    ]
+
+    cost_total = _build_hourly_stats(
+        [record], "cost_total", base_sum=1.0, tariff_high_rate=0.18, tariff_low_rate=0.12
+    )
+    assert cost_total == [
+        {"start": "2026-06-23T22:00:00+00:00", "sum": 1.12, "state": 0.12},
+        {"start": "2026-06-24T07:00:00+00:00", "sum": 1.48, "state": 0.36},
+    ]
 
 
 def test_build_hourly_stats_bratislava_to_utc_and_cumulative_sum():

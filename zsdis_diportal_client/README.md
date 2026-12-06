@@ -38,8 +38,8 @@ Nezabudni nastaviť svoj **`hdo_primary`** kód zo zmluvy (prípadne aj `hdo_wat
 
 1. Prejdi do **Nastavenia → Ovládacie panely → Energia**.
 2. V sekcii **Elektrická sieť** klikni na **Pridať spotrebu**:
-   - **Jednotarifne:** vyber `zsdis_diportal:consumption_total`.
-   - **Dvojtarifne (VT/NT):** pridaj `zsdis_diportal:consumption_vt` (s cenou vysokej tarify) a potom `zsdis_diportal:consumption_nt` (s cenou nízkej tarify).
+   - **Jednotarifne:** vyber `zsdis_diportal:consumption_total` a ako sledovanie nákladov vyber `zsdis_diportal:cost_total`.
+   - **Dvojtarifne (VT/NT):** pridaj `zsdis_diportal:consumption_vt` (s nákladmi `zsdis_diportal:cost_vt`) a potom `zsdis_diportal:consumption_nt` (s nákladmi `zsdis_diportal:cost_nt`).
 
 *Poznámka: ZSDIS zverejňuje 15-minútové dáta vždy nasledujúce ráno, takže „Dnes“ ostáva prázdne a „Včera“ aj história sa doplnia automaticky.*
 
@@ -113,10 +113,10 @@ You can configure *either* or *both*. If both are configured, the app prioritize
 1. Go to **Settings → Dashboards → Energy**.
 2. Under **Electricity grid**, click **Add Consumption**.
 3. **Choose your setup:**
-   - **Option A (Simple Total):** Select **`zsdis_diportal:consumption_total`** (`ZSDIS Consumption Total`).
+   - **Option A (Simple Total):** Select **`zsdis_diportal:consumption_total`** (`ZSDIS Consumption Total`) and link **`zsdis_diportal:cost_total`** (`ZSDIS Cost Total`) for cost tracking.
    - **Option B (Multi-Tariff):**
-     1. Add **`zsdis_diportal:consumption_vt`** (`ZSDIS Consumption VT (High Tariff)`) and enter your High tariff price.
-     2. Click **Add Consumption** again, select **`zsdis_diportal:consumption_nt`** (`ZSDIS Consumption NT (Low Tariff)`), and enter your Low tariff price.
+     1. Add **`zsdis_diportal:consumption_vt`** (`ZSDIS Consumption VT (High Tariff)`) and link **`zsdis_diportal:cost_vt`** (`ZSDIS Cost VT (High Tariff)`).
+     2. Click **Add Consumption** again, select **`zsdis_diportal:consumption_nt`** (`ZSDIS Consumption NT (Low Tariff)`), and link **`zsdis_diportal:cost_nt`** (`ZSDIS Cost NT (Low Tariff)`).
 4. Click **Save**.
 
 *Note: Because ZSDIS only publishes data the following morning, your Energy Dashboard for "Today" will usually be empty, while "Yesterday" and historical days will be populated automatically.*
