@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.1] - 2026-12-06
+
+### Documentation
+- Expanded and synchronized documentation across `README.md`, `zsdis_diportal_client/README.md`, `zsdis_diportal_client/DOCS.md`, option translations (`translations/en.yaml`, `translations/sk.yaml`), and `.github/copilot-instructions.md` to cover all `v0.4.0` features (cost statistics, HDO disk cache, 2Captcha balance monitoring, persistent notifications, multi-meter discovery, and `zsdis_diportal_sync` manual event).
+
 ## [0.4.0] - 2026-12-06
 
 ### Added
