@@ -1,9 +1,12 @@
+import asyncio
 import json
 import sys
 from datetime import date, datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "zsdis_diportal_client"))
 
@@ -58,3 +61,73 @@ def test_compute_next_run_exact_minute():
     )
     assert next_run == datetime(2026, 12, 6, 7, 0, 0, tzinfo=tz)
     assert label == ":00 (exact)"
+
+
+@pytest.mark.asyncio
+async def test_authenticate_with_backoff_retries_and_notifies():
+    client = MagicMock()
+    client.ensure_authenticated = AsyncMock(side_effect=[False, False, True])
+    ha = MagicMock()
+    ha.send_persistent_notification = AsyncMock(return_value=True)
+    ha.dismiss_persistent_notification = AsyncMock(return_value=True)
+    stop_event = asyncio.Event()
+
+    with patch("main._sleep_interruptible", new=AsyncMock(return_value=False)) as sleep_mock:
+        ok = await main.authenticate_with_backoff(
+            client, ha, stop_event, delays=(10, 20, 30)
+        )
+
+    assert ok is True
+    assert client.ensure_authenticated.call_count == 3
+    assert [c.args[0] for c in sleep_mock.call_args_list] == [10, 20]
+    ha.send_persistent_notification.assert_called_once()
+    assert ha.send_persistent_notification.call_args.args[0] == main.AUTH_NOTIFICATION_ID
+    ha.dismiss_persistent_notification.assert_called_with(main.AUTH_NOTIFICATION_ID)
+
+
+def test_incomplete_dates_tracking_and_pruning(tmp_path, monkeypatch):
+    state_file = tmp_path / "state.json"
+    monkeypatch.setattr(main, "STATE_FILE", state_file)
+
+    state = {"last_imported_date": "2026-12-05", "incomplete_dates": ["2026-11-20"]}
+    # Add 2026-12-04 as incomplete
+    main.update_incomplete_dates(state, date(2026, 12, 4), is_complete=False, interval_count=60)
+    assert state["incomplete_dates"] == ["2026-11-20", "2026-12-04"]
+
+    # Prunes 2026-11-20 (> 7 days before 2026-12-05) and starts at 2026-12-04
+    start = main.compute_fetch_start_date(state, date(2026, 12, 5))
+    assert state["incomplete_dates"] == ["2026-12-04"]
+    assert start == date(2026, 12, 4)
+
+    # Once 2026-12-04 becomes complete, removed and start moves to yesterday + 1
+    main.update_incomplete_dates(state, date(2026, 12, 4), is_complete=True, interval_count=96)
+    assert state["incomplete_dates"] == []
+    assert main.compute_fetch_start_date(state, date(2026, 12, 5)) == date(2026, 12, 6)
+
+
+@pytest.mark.asyncio
+async def test_update_twocaptcha_balance_low_and_ok(tmp_path, monkeypatch):
+    state_file = tmp_path / "state.json"
+    monkeypatch.setattr(main, "STATE_FILE", state_file)
+    state = {}
+
+    client = MagicMock()
+    ha = MagicMock()
+    ha.publish_twocaptcha_balance = AsyncMock(return_value=True)
+    ha.send_persistent_notification = AsyncMock(return_value=True)
+    ha.dismiss_persistent_notification = AsyncMock(return_value=True)
+
+    # Low balance (< $0.50) triggers notification
+    client.get_twocaptcha_balance = AsyncMock(return_value=0.35)
+    bal = await main.update_twocaptcha_balance(client, ha, state)
+    assert bal == 0.35
+    assert state["last_twocaptcha_balance"] == 0.35
+    ha.publish_twocaptcha_balance.assert_called_with(0.35)
+    ha.send_persistent_notification.assert_called_once()
+    assert ha.send_persistent_notification.call_args.args[0] == main.BALANCE_NOTIFICATION_ID
+
+    # Healthy balance dismisses notification
+    client.get_twocaptcha_balance = AsyncMock(return_value=3.50)
+    bal = await main.update_twocaptcha_balance(client, ha, state)
+    assert bal == 3.50
+    ha.dismiss_persistent_notification.assert_called_with(main.BALANCE_NOTIFICATION_ID)

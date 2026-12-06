@@ -327,6 +327,50 @@ class HomeAssistantIntegration:
             logger.debug(f"{entity_id} = {state}")
         return ok
 
+    async def send_persistent_notification(
+        self,
+        notification_id: str,
+        title: str,
+        message: str,
+    ) -> bool:
+        """Create or update a persistent notification in Home Assistant."""
+        if not self.token:
+            return False
+        return await self._post(
+            '/api/services/persistent_notification/create',
+            {
+                'notification_id': notification_id,
+                'title': title,
+                'message': message,
+            },
+        )
+
+    async def dismiss_persistent_notification(self, notification_id: str) -> bool:
+        """Dismiss a persistent notification in Home Assistant."""
+        if not self.token:
+            return False
+        return await self._post(
+            '/api/services/persistent_notification/dismiss',
+            {'notification_id': notification_id},
+        )
+
+    async def publish_twocaptcha_balance(self, balance_usd: float) -> bool:
+        """Publish the 2Captcha account balance sensor in Home Assistant."""
+        if not self.token:
+            return False
+        ts = datetime.now(tz=timezone.utc).isoformat()
+        return await self.set_state(
+            'sensor.zsdis_twocaptcha_balance',
+            round(balance_usd, 2),
+            {
+                'friendly_name': 'ZSDIS 2Captcha Balance',
+                'unit_of_measurement': 'USD',
+                'device_class': 'monetary',
+                'icon': 'mdi:wallet-outline',
+                'last_update': ts,
+            },
+        )
+
     # ─── Schedule helper integration ──────────────────────────────────────────
 
     async def sync_schedule_helper(

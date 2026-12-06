@@ -33,6 +33,13 @@ logger = logging.getLogger(__name__)
 STATE_FILE = Path(os.environ.get('STATE_FILE', '/data/state.json'))
 CONFIG_PATH = Path(os.environ.get('CONFIG_PATH', '/data/options.json'))
 
+AUTH_NOTIFICATION_ID = 'zsdis_diportal_auth'
+FETCH_NOTIFICATION_ID = 'zsdis_diportal_fetch'
+BALANCE_NOTIFICATION_ID = 'zsdis_diportal_twocaptcha_balance'
+TWOCAPTCHA_LOW_BALANCE_USD = 0.50
+INCOMPLETE_LOOKBACK_DAYS = 7
+STARTUP_AUTH_BACKOFF_SECONDS = (60, 300, 900, 3600)
+
 # Randomised once per process start so config reloads don't re-roll the hour.
 _DEFAULT_UPDATE_HOUR: int = random.randint(4, 12)
 
@@ -97,6 +104,66 @@ def load_state() -> dict:
 def save_state(state: dict) -> None:
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(json.dumps(state, indent=2), encoding='utf-8')
+
+
+def update_incomplete_dates(
+    state: dict,
+    target_date: date,
+    is_complete: bool,
+    interval_count: int,
+) -> None:
+    """Track days with fewer than 92 intervals so they are re-checked on the next run."""
+    dates_set = set(state.get('incomplete_dates') or [])
+    date_str = str(target_date)
+    if not is_complete:
+        if date_str not in dates_set:
+            dates_set.add(date_str)
+        logger.warning(
+            f"Day {date_str} returned only {interval_count} intervals (< 92) — "
+            "will re-check on next run"
+        )
+    elif date_str in dates_set:
+        dates_set.remove(date_str)
+        logger.info(
+            f"Previously incomplete day {date_str} is now complete "
+            f"({interval_count} intervals)"
+        )
+    state['incomplete_dates'] = sorted(dates_set)
+
+
+def compute_fetch_start_date(state: dict, yesterday: date) -> date:
+    """
+    Determine the earliest date to fetch, accounting for incomplete days within the
+    lookback window while pruning stale incomplete markers.
+    """
+    cutoff = yesterday - timedelta(days=INCOMPLETE_LOOKBACK_DAYS)
+    raw_incomplete = state.get('incomplete_dates') or []
+    kept_incomplete: list[str] = []
+    for item in raw_incomplete:
+        try:
+            d = date.fromisoformat(item)
+            if d >= cutoff:
+                kept_incomplete.append(str(d))
+        except ValueError:
+            continue
+    kept_incomplete = sorted(set(kept_incomplete))
+    if kept_incomplete != raw_incomplete:
+        state['incomplete_dates'] = kept_incomplete
+        save_state(state)
+
+    last_imported_str = state.get('last_imported_date')
+    if last_imported_str:
+        try:
+            normal_start = date.fromisoformat(last_imported_str) + timedelta(days=1)
+        except ValueError:
+            normal_start = yesterday
+    else:
+        normal_start = yesterday
+
+    if kept_incomplete:
+        earliest_incomplete = date.fromisoformat(kept_incomplete[0])
+        return min(normal_start, earliest_incomplete)
+    return normal_start
 
 
 # ─── Scheduling ───────────────────────────────────────────────────────────────
@@ -270,6 +337,9 @@ async def fetch_and_publish_day(
                 f"Statistics import failed for {target_date} — Energy Dashboard may lag"
             )
 
+    interval_count = int(data.get('interval_count', len(data.get('intervals') or [])))
+    is_complete = bool(data.get('is_complete', True))
+
     last_day_data = {
         'date': str(target_date),
         'total_kwh': total,
@@ -279,8 +349,78 @@ async def fetch_and_publish_day(
         'monthly_kwh': monthly_kwh,
         'tariff_high_rate': high_rate,
         'tariff_low_rate': low_rate,
+        'interval_count': interval_count,
+        'is_complete': is_complete,
     }
     return ok, last_day_data
+
+
+async def authenticate_with_backoff(
+    client: ZSDISClient,
+    ha: HomeAssistantIntegration,
+    stop_event: asyncio.Event,
+    delays: tuple[int, ...] = STARTUP_AUTH_BACKOFF_SECONDS,
+) -> bool:
+    """
+    Authenticate with ZSDIS on startup, retrying with exponential backoff if
+    the initial attempt fails (e.g. network not ready or temporary outage).
+    """
+    if await client.ensure_authenticated():
+        await ha.dismiss_persistent_notification(AUTH_NOTIFICATION_ID)
+        return True
+
+    await ha.send_persistent_notification(
+        AUTH_NOTIFICATION_ID,
+        title="ZSDIS Diportal — Authentication Failed",
+        message=(
+            "Could not log in to diportal.sk. Check your portal credentials / 2Captcha key "
+            "or provide a fresh `cookie_string` in the app configuration. "
+            "Automatic retries are running in the background."
+        ),
+    )
+
+    attempt_idx = 0
+    while not stop_event.is_set():
+        delay = delays[min(attempt_idx, len(delays) - 1)]
+        logger.warning(f"Startup authentication failed — retrying in {delay}s...")
+        stopped = await _sleep_interruptible(delay, stop_event)
+        if stopped or stop_event.is_set():
+            return False
+
+        attempt_idx += 1
+        if await client.ensure_authenticated():
+            await ha.dismiss_persistent_notification(AUTH_NOTIFICATION_ID)
+            return True
+
+    return False
+
+
+async def update_twocaptcha_balance(
+    client: ZSDISClient,
+    ha: HomeAssistantIntegration,
+    state: dict,
+) -> Optional[float]:
+    """Query 2Captcha balance, publish HA sensor, and warn if credit is low."""
+    balance = await client.get_twocaptcha_balance()
+    if balance is None:
+        return None
+
+    await ha.publish_twocaptcha_balance(balance)
+    state['last_twocaptcha_balance'] = balance
+    save_state(state)
+
+    if balance < TWOCAPTCHA_LOW_BALANCE_USD:
+        await ha.send_persistent_notification(
+            BALANCE_NOTIFICATION_ID,
+            title="ZSDIS Diportal — Low 2Captcha Balance",
+            message=(
+                f"Your 2Captcha balance is low (${balance:.2f} USD). "
+                "Top up your account to keep automatic ZSDIS login working."
+            ),
+        )
+    else:
+        await ha.dismiss_persistent_notification(BALANCE_NOTIFICATION_ID)
+    return balance
 
 
 async def run_historical_import(
@@ -465,6 +605,9 @@ async def tariff_and_sensor_watchdog(
                         tariff_low_rate=last_day['tariff_low_rate'],
                         monthly_kwh=last_day.get('monthly_kwh'),
                     )
+                last_balance = state.get('last_twocaptcha_balance')
+                if last_balance is not None:
+                    await ha.publish_twocaptcha_balance(last_balance)
 
             if primary_code:
                 status = parser.get_status_from_cache()
@@ -541,16 +684,11 @@ async def main() -> None:
 
         # ── Authentication ──
         logger.info("Authenticating with diportal.sk...")
-        authenticated = await client.ensure_authenticated()
-
-        if not authenticated:
-            logger.warning("Waiting for manual cookie bootstrap (or shutdown)...")
-            while not stop_event.is_set():
-                if await _sleep_interruptible(3600, stop_event):
-                    break
+        if not await authenticate_with_backoff(client, ha, stop_event):
             return
 
         logger.info("Authenticated!")
+        await update_twocaptcha_balance(client, ha, state)
 
         # ── Auto-Discover IDs ──
         dp_id = config.get('delivery_point_id', '')
@@ -576,9 +714,8 @@ async def main() -> None:
             logger.info("Starting historical data import...")
             await run_historical_import(client, ha, config, state, nt_intervals)
 
-        # ── Fetch any missing days immediately on startup ──
+        # ── Fetch any missing (or incomplete) days immediately on startup ──
         yesterday = _now_local().date() - timedelta(days=1)
-        last_imported_str = state.get('last_imported_date')
         last_day_data = state.get('last_day_data')
 
         if last_day_data and last_day_data.get('date') == str(yesterday):
@@ -594,11 +731,8 @@ async def main() -> None:
                 monthly_kwh=last_day_data.get('monthly_kwh'),
             )
 
-        if last_imported_str:
-            start_fetch_date = date.fromisoformat(last_imported_str) + timedelta(days=1)
-            if start_fetch_date > yesterday and not last_day_data:
-                start_fetch_date = yesterday
-        else:
+        start_fetch_date = compute_fetch_start_date(state, yesterday)
+        if not last_day_data and start_fetch_date > yesterday:
             start_fetch_date = yesterday
 
         if start_fetch_date <= yesterday:
@@ -608,9 +742,17 @@ async def main() -> None:
                     client, ha, current, config, nt_intervals
                 )
                 if ok:
-                    state['last_imported_date'] = str(current)
+                    prev_last = state.get('last_imported_date')
+                    if not prev_last or str(current) > prev_last:
+                        state['last_imported_date'] = str(current)
                     if day_data:
                         state['last_day_data'] = day_data
+                        update_incomplete_dates(
+                            state,
+                            current,
+                            day_data.get('is_complete', True),
+                            day_data.get('interval_count', 0),
+                        )
                     save_state(state)
                 else:
                     break
@@ -648,6 +790,8 @@ async def main() -> None:
 
             max_retries = 3
             retry_delay_seconds = 15 * 60
+            auth_failed_final = False
+            fetch_failed_final = False
 
             for attempt in range(1, max_retries + 1):
                 if stop_event.is_set():
@@ -659,24 +803,25 @@ async def main() -> None:
                         logger.error(
                             f"Re-authentication failed (attempt {attempt}/{max_retries})"
                         )
+                        auth_failed_final = True
                         if attempt < max_retries:
                             await _sleep_interruptible(retry_delay_seconds, stop_event)
                         continue
+                    await ha.dismiss_persistent_notification(AUTH_NOTIFICATION_ID)
+
+                auth_failed_final = False
+                await update_twocaptcha_balance(client, ha, state)
 
                 parser.invalidate_cache()
                 _, nt_intervals = await update_tariff_sensors(ha, parser, config)
 
                 yesterday = _now_local().date() - timedelta(days=1)
-                last_imported_str = state.get('last_imported_date')
-                if last_imported_str:
-                    start_fetch_date = (
-                        date.fromisoformat(last_imported_str) + timedelta(days=1)
-                    )
-                else:
-                    start_fetch_date = yesterday
+                start_fetch_date = compute_fetch_start_date(state, yesterday)
 
                 if start_fetch_date > yesterday:
                     logger.info("Daily data is already up to date")
+                    await ha.dismiss_persistent_notification(FETCH_NOTIFICATION_ID)
+                    fetch_failed_final = False
                     break
 
                 all_ok = True
@@ -686,9 +831,17 @@ async def main() -> None:
                         client, ha, current, config, nt_intervals
                     )
                     if ok:
-                        state['last_imported_date'] = str(current)
+                        prev_last = state.get('last_imported_date')
+                        if not prev_last or str(current) > prev_last:
+                            state['last_imported_date'] = str(current)
                         if day_data:
                             state['last_day_data'] = day_data
+                            update_incomplete_dates(
+                                state,
+                                current,
+                                day_data.get('is_complete', True),
+                                day_data.get('interval_count', 0),
+                            )
                         save_state(state)
                     else:
                         all_ok = False
@@ -697,13 +850,38 @@ async def main() -> None:
 
                 if all_ok:
                     logger.info("Daily run complete")
+                    await ha.dismiss_persistent_notification(FETCH_NOTIFICATION_ID)
+                    await ha.dismiss_persistent_notification(AUTH_NOTIFICATION_ID)
+                    fetch_failed_final = False
                     break
+
+                fetch_failed_final = True
                 logger.warning(f"Data fetch failed (attempt {attempt}/{max_retries})")
                 if attempt < max_retries:
                     logger.info("Retrying in 15 minutes...")
                     await _sleep_interruptible(retry_delay_seconds, stop_event)
                 else:
                     logger.error("All retries exhausted — will retry tomorrow")
+
+            if not stop_event.is_set():
+                if auth_failed_final:
+                    await ha.send_persistent_notification(
+                        AUTH_NOTIFICATION_ID,
+                        title="ZSDIS Diportal — Authentication Failed",
+                        message=(
+                            "Daily re-authentication with diportal.sk failed after 3 attempts. "
+                            "Check your credentials, 2Captcha balance, or update `cookie_string`."
+                        ),
+                    )
+                elif fetch_failed_final:
+                    await ha.send_persistent_notification(
+                        FETCH_NOTIFICATION_ID,
+                        title="ZSDIS Diportal — Data Fetch Failed",
+                        message=(
+                            "Could not fetch yesterday's consumption data after 3 attempts. "
+                            "Check the app logs for details; another sync will run tomorrow."
+                        ),
+                    )
 
             min_next_date = run_date + timedelta(days=1)
 

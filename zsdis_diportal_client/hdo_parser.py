@@ -6,9 +6,12 @@ Fetches the current tariff switching schedule from the public ZSDIS website
 (no login required) and evaluates NT/VT tariff state in Europe/Bratislava time.
 """
 
+import json
 import logging
+import os
 import re
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -18,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 HDO_PAGE_URL = 'https://www.zsdis.sk/Uvod/Online-sluzby/Casy-prepinania-nizkej-a-vysokej-tarify'
 HDO_PAGE_URL_ALT = 'https://www.zsdis.sk/sk/distribucna-siet/hdo'
+HDO_CACHE_FILE = Path(os.environ.get('HDO_CACHE_FILE', '/data/hdo_cache.json'))
 
 
 def get_slovak_tz():
@@ -36,9 +40,15 @@ def _now_slovak() -> datetime:
 class HDOParser:
     """Fetches, parses, and caches ZSDIS HDO tariff schedules."""
 
-    def __init__(self, primary_code: str = '', water_heater_code: str = ''):
+    def __init__(
+        self,
+        primary_code: str = '',
+        water_heater_code: str = '',
+        cache_file: Optional[Path] = None,
+    ):
         self.primary_code = str(primary_code or '').strip()
         self.water_heater_code = str(water_heater_code or '').strip()
+        self.cache_file = cache_file or HDO_CACHE_FILE
         self._schedule_cache: Optional[dict[str, list[tuple[time, time]]]] = None
         self._cache_date: Optional[date] = None
         self._schedule_source: str = 'unavailable'
@@ -72,6 +82,64 @@ class HDOParser:
         if not code or not self._schedule_cache:
             return []
         return list(self._schedule_cache.get(code, []))
+
+    def _load_disk_cache(self) -> dict[str, list[tuple[time, time]]]:
+        """Load persisted HDO schedules from disk cache if valid."""
+        if not self.cache_file or not self.cache_file.exists():
+            return {}
+        try:
+            raw = json.loads(self.cache_file.read_text(encoding='utf-8'))
+            schedules_raw = raw.get('schedules', {})
+            if not isinstance(schedules_raw, dict):
+                return {}
+            parsed: dict[str, list[tuple[time, time]]] = {}
+            for code, pairs in schedules_raw.items():
+                if not isinstance(pairs, list):
+                    continue
+                intervals: list[tuple[time, time]] = []
+                for pair in pairs:
+                    if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                        continue
+                    try:
+                        start = datetime.strptime(pair[0], '%H:%M').time()
+                        end = datetime.strptime(pair[1], '%H:%M').time()
+                        intervals.append((start, end))
+                    except (ValueError, TypeError):
+                        continue
+                if intervals:
+                    parsed[str(code)] = intervals
+            return parsed
+        except Exception as e:
+            logger.warning(f"Failed to read HDO disk cache ({self.cache_file}): {e}")
+            return {}
+
+    def _save_disk_cache(self, schedules: dict[str, list[tuple[time, time]]]) -> None:
+        """Persist non-empty HDO schedules to disk, merging with existing entries."""
+        if not self.cache_file:
+            return
+        non_empty = {code: ivs for code, ivs in schedules.items() if code and ivs}
+        if not non_empty:
+            return
+        try:
+            merged = self._load_disk_cache()
+            merged.update(non_empty)
+            serialized = {
+                code: [[s.strftime('%H:%M'), e.strftime('%H:%M')] for s, e in ivs]
+                for code, ivs in merged.items()
+            }
+            self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+            self.cache_file.write_text(
+                json.dumps(
+                    {
+                        'saved_at': _now_slovak().isoformat(),
+                        'schedules': serialized,
+                    },
+                    indent=2,
+                ),
+                encoding='utf-8',
+            )
+        except OSError as e:
+            logger.warning(f"Failed to write HDO disk cache ({self.cache_file}): {e}")
 
     async def _fetch_schedule_page(self) -> Optional[str]:
         """Fetch the ZSDIS HDO schedule page HTML over verified HTTPS."""
@@ -208,17 +276,52 @@ class HDOParser:
 
         if self._cache_date != today or self._schedule_cache is None:
             html = await self._fetch_schedule_page()
+            schedule_primary: list[tuple[time, time]] = []
+            schedule_wh: list[tuple[time, time]] = []
+            used_disk_cache = False
+            fetched_web_ok = False
+
             if html:
-                schedule_primary = self._parse_schedule(html, self.primary_code)
-                schedule_wh = self._parse_schedule(html, self.water_heater_code)
+                if self.primary_code:
+                    schedule_primary = self._parse_schedule(html, self.primary_code)
+                if self.water_heater_code:
+                    schedule_wh = self._parse_schedule(html, self.water_heater_code)
+                to_save: dict[str, list[tuple[time, time]]] = {}
+                if self.primary_code and schedule_primary:
+                    to_save[self.primary_code] = schedule_primary
+                if self.water_heater_code and schedule_wh:
+                    to_save[self.water_heater_code] = schedule_wh
+                if to_save:
+                    self._save_disk_cache(to_save)
+                fetched_web_ok = True
+
+            # Fallback to disk cache if web fetch failed or any configured code was empty
+            needs_primary_fallback = bool(self.primary_code and not schedule_primary)
+            needs_wh_fallback = bool(self.water_heater_code and not schedule_wh)
+            if needs_primary_fallback or needs_wh_fallback:
+                disk_cache = self._load_disk_cache()
+                if needs_primary_fallback and disk_cache.get(self.primary_code):
+                    schedule_primary = disk_cache[self.primary_code]
+                    used_disk_cache = True
+                if needs_wh_fallback and disk_cache.get(self.water_heater_code):
+                    schedule_wh = disk_cache[self.water_heater_code]
+                    used_disk_cache = True
+
+            if used_disk_cache:
+                logger.warning(
+                    "Could not fetch fresh HDO schedule from ZSDIS — using cached schedule from disk"
+                )
+                schedule_source = 'disk_cache'
+            elif fetched_web_ok and (
+                (not self.primary_code or schedule_primary)
+                and (not self.water_heater_code or schedule_wh)
+            ):
                 schedule_source = 'web'
             else:
                 logger.warning(
                     "Could not fetch HDO schedule from ZSDIS — NT intervals unavailable. "
                     "All consumption will be treated as VT until the next successful fetch."
                 )
-                schedule_primary = []
-                schedule_wh = []
                 schedule_source = 'unavailable'
 
             self._schedule_cache = {}
