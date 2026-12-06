@@ -25,9 +25,11 @@ INTERVAL_DATA_API = f'{BASE_URL}/portal/api/interval-data/getProfileData'
 MONTHLY_CONSUMPTION_API = f'{BASE_URL}/portal/api/history-consumption/list'
 TWOCAPTCHA_CREATE_TASK_URL = 'https://api.2captcha.com/createTask'
 TWOCAPTCHA_GET_RESULT_URL = 'https://api.2captcha.com/getTaskResult'
+TWOCAPTCHA_GET_BALANCE_URL = 'https://api.2captcha.com/getBalance'
 ZSDIS_RECAPTCHA_SITE_KEY = '6LfdaLUZAAAAAHCVziF1iDFvmCxAjlIP1xF6pjHg'
 
 RAW_RETENTION_DAYS = 7
+MIN_COMPLETE_INTERVALS = 92
 
 
 class ZSDISClient:
@@ -265,6 +267,33 @@ class ZSDISClient:
             await asyncio.sleep(3600)
 
     # ─── Auto-Login via 2Captcha v2 ───────────────────────────────────────────
+
+    async def get_twocaptcha_balance(self) -> Optional[float]:
+        """Query remaining 2Captcha account balance (USD) via JSON API v2."""
+        if not self.twocaptcha_api_key:
+            return None
+
+        try:
+            session = await self._get_session()
+            async with session.post(
+                TWOCAPTCHA_GET_BALANCE_URL,
+                json={"clientKey": self.twocaptcha_api_key},
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as resp:
+                if resp.status != 200:
+                    logger.warning(f"2Captcha balance check failed: HTTP {resp.status}")
+                    return None
+                res = await resp.json(content_type=None)
+                if res.get("errorId") != 0:
+                    logger.warning(
+                        f"2Captcha balance error: "
+                        f"{res.get('errorCode')} — {res.get('errorDescription')}"
+                    )
+                    return None
+                return round(float(res.get("balance", 0.0)), 4)
+        except Exception as e:
+            logger.warning(f"2Captcha balance check error: {e}")
+            return None
 
     async def _solve_captcha(self) -> Optional[str]:
         """Solve ZSDIS invisible reCAPTCHA via the 2Captcha JSON v2 API."""
@@ -633,6 +662,8 @@ class ZSDISClient:
                 'total_kwh': round(total_kwh, 3),
                 'vt_kwh': round(vt_kwh, 3),
                 'nt_kwh': round(nt_kwh, 3),
+                'interval_count': len(enriched_intervals),
+                'is_complete': len(enriched_intervals) >= MIN_COMPLETE_INTERVALS,
                 'intervals': enriched_intervals,
             }
         except Exception as e:

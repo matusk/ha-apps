@@ -156,3 +156,39 @@ async def test_send_stats_chunked_splits_large_batches():
     assert len(ws.send_json.call_args_list[0].args[0]["stats"]) == 2000
     assert len(ws.send_json.call_args_list[1].args[0]["stats"]) == 2000
     assert len(ws.send_json.call_args_list[2].args[0]["stats"]) == 500
+
+
+@pytest.mark.asyncio
+async def test_persistent_notifications_and_balance_sensor():
+    ha = HomeAssistantIntegration()
+    ha.token = "dummy"
+    ha._post = AsyncMock(return_value=True)
+
+    ok_create = await ha.send_persistent_notification(
+        "zsdis_diportal_auth", "Auth Title", "Auth Message"
+    )
+    assert ok_create is True
+    ha._post.assert_called_with(
+        "/api/services/persistent_notification/create",
+        {
+            "notification_id": "zsdis_diportal_auth",
+            "title": "Auth Title",
+            "message": "Auth Message",
+        },
+    )
+
+    ok_dismiss = await ha.dismiss_persistent_notification("zsdis_diportal_auth")
+    assert ok_dismiss is True
+    ha._post.assert_called_with(
+        "/api/services/persistent_notification/dismiss",
+        {"notification_id": "zsdis_diportal_auth"},
+    )
+
+    ha.set_state = AsyncMock(return_value=True)
+    ok_bal = await ha.publish_twocaptcha_balance(2.3456)
+    assert ok_bal is True
+    eid, state_val, attrs = ha.set_state.call_args.args
+    assert eid == "sensor.zsdis_twocaptcha_balance"
+    assert state_val == 2.35
+    assert attrs["unit_of_measurement"] == "USD"
+    assert attrs["device_class"] == "monetary"

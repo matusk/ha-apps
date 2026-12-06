@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.0] - 2026-12-06
+
+### Added
+- **Startup authentication backoff** — retries failed initial logins on startup with `60s -> 300s -> 900s -> 3600s` backoff instead of blocking until a manual restart.
+- **Persistent HDO disk cache (`/data/hdo_cache.json`)** — stores the last valid HDO schedules on disk and falls back to them automatically if `www.zsdis.sk` is unreachable, preventing NT consumption from falling back to VT.
+- **Home Assistant persistent notifications** — raises actionable notifications in HA on authentication failure (`zsdis_diportal_auth`), daily fetch failure (`zsdis_diportal_fetch`), or low 2Captcha balance (`zsdis_diportal_twocaptcha_balance`), and automatically dismisses them once resolved.
+- **Incomplete-day detection & re-check** — marks days returning fewer than 92 quarter-hour intervals and automatically re-verifies them on the next run (up to 7 days back) while keeping cumulative statistics monotonic.
+- **2Captcha balance sensor** — publishes `sensor.zsdis_twocaptcha_balance` (USD) when a `twocaptcha_api_key` is configured and warns when balance drops below `$0.50`.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

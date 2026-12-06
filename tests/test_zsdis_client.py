@@ -98,3 +98,56 @@ async def test_solve_captcha_v2_flow():
     assert first_call.kwargs["json"]["clientKey"] == "test-key"
     assert first_call.kwargs["json"]["task"]["type"] == "RecaptchaV2TaskProxyless"
     assert first_call.kwargs["json"]["task"]["isInvisible"] is True
+
+
+def test_parse_profile_data_completeness_flag():
+    client = ZSDISClient()
+    target = date(2026, 6, 24)
+
+    def _make_raw(count: int) -> dict:
+        vals = [{"measuredAt": f"{i // 4:02d}:{(i % 4) * 15:02d}:00", "measuredValue": 1.0} for i in range(count)]
+        return {"data": {"profileData": {"dailyIntervalData": [{"date": "2026-06-24", "consumption": count * 0.25, "values": vals}]}}}
+
+    incomplete = client._parse_profile_data(_make_raw(80), target)
+    assert incomplete["interval_count"] == 80
+    assert incomplete["is_complete"] is False
+
+    dst_spring = client._parse_profile_data(_make_raw(92), target)
+    assert dst_spring["interval_count"] == 92
+    assert dst_spring["is_complete"] is True
+
+    normal = client._parse_profile_data(_make_raw(96), target)
+    assert normal["interval_count"] == 96
+    assert normal["is_complete"] is True
+
+
+@pytest.mark.asyncio
+async def test_get_twocaptcha_balance_success_and_missing_key():
+    empty_client = ZSDISClient(twocaptcha_api_key="")
+    assert await empty_client.get_twocaptcha_balance() is None
+
+    client = ZSDISClient(twocaptcha_api_key="test-key")
+    resp = MagicMock()
+    resp.status = 200
+    resp.__aenter__ = AsyncMock(return_value=resp)
+    resp.__aexit__ = AsyncMock(return_value=False)
+    resp.json = AsyncMock(return_value={"errorId": 0, "balance": 4.3219})
+
+    mock_session = MagicMock()
+    mock_session.closed = False
+    mock_session.post = MagicMock(return_value=resp)
+    client._session = mock_session
+
+    bal = await client.get_twocaptcha_balance()
+    assert bal == 4.3219
+    call = mock_session.post.call_args
+    assert call.args[0] == zsdis_client.TWOCAPTCHA_GET_BALANCE_URL
+    assert call.kwargs["json"] == {"clientKey": "test-key"}
+
+    err_resp = MagicMock()
+    err_resp.status = 200
+    err_resp.__aenter__ = AsyncMock(return_value=err_resp)
+    err_resp.__aexit__ = AsyncMock(return_value=False)
+    err_resp.json = AsyncMock(return_value={"errorId": 1, "errorCode": "ERROR_KEY_DOES_NOT_EXIST"})
+    mock_session.post = MagicMock(return_value=err_resp)
+    assert await client.get_twocaptcha_balance() is None

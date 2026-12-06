@@ -1,7 +1,10 @@
 import sys
 from datetime import datetime, time
 from pathlib import Path
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "zsdis_diportal_client"))
 
@@ -78,3 +81,41 @@ def test_get_status_from_cache():
     assert status["hdo_primary_active"] is True
     assert status["water_heater_on"] is False
     assert status["schedule_source"] == "web"
+
+
+@pytest.mark.asyncio
+async def test_hdo_disk_cache_save_and_fallback(tmp_path):
+    cache_file = tmp_path / "hdo_cache.json"
+    parser = HDOParser(primary_code="259", water_heater_code="246", cache_file=cache_file)
+    parser._fetch_schedule_page = AsyncMock(return_value=SAMPLE_HTML)
+
+    status = await parser.get_current_status()
+    assert status["schedule_source"] == "web"
+    assert cache_file.exists()
+    assert parser.get_cached_intervals("259") == [
+        (time(0, 30), time(8, 30)),
+        (time(11, 30), time(21, 30)),
+    ]
+
+    # New instance when zsdis.sk is down -> should fall back to disk_cache
+    parser2 = HDOParser(primary_code="259", water_heater_code="246", cache_file=cache_file)
+    parser2._fetch_schedule_page = AsyncMock(return_value=None)
+    status2 = await parser2.get_current_status()
+    assert status2["schedule_source"] == "disk_cache"
+    assert parser2.get_cached_intervals("259") == [
+        (time(0, 30), time(8, 30)),
+        (time(11, 30), time(21, 30)),
+    ]
+    assert parser2.get_cached_intervals("246") == [(time(22, 0), time(6, 0))]
+
+
+@pytest.mark.asyncio
+async def test_hdo_unavailable_without_web_or_disk_cache(tmp_path):
+    cache_file = tmp_path / "missing_cache.json"
+
+    parser = HDOParser(primary_code="259", cache_file=cache_file)
+    parser._fetch_schedule_page = AsyncMock(return_value=None)
+    status = await parser.get_current_status()
+    assert status["schedule_source"] == "unavailable"
+    assert status["primary_tariff"] == "high"
+    assert parser.get_cached_intervals("259") == []

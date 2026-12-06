@@ -9,7 +9,7 @@ Fetches daily 15-minute electricity consumption from [ZSDIS diportal.sk](https:/
 - **Schedule Helpers** — automatically creates and updates `schedule.zsdis_nt_schedule` and `schedule.zsdis_water_heater_schedule` helpers (splitting overnight intervals at midnight).
 - **Automated or Manual Login** — supports automated login via [2Captcha](https://2captcha.com/) v2 API (`createTask`/`getTaskResult`) or manual session cookie fallback.
 - **Historical Backfill** — downloads missing historical data from `historical_start_date` up to yesterday.
-- **Restart Resilient** — automatically restores sensor states if Home Assistant Core restarts.
+- **Restart & Outage Resilient** — automatically restores sensor states if Home Assistant Core restarts, retries startup authentication with backoff, caches HDO schedules on disk (`/data/hdo_cache.json`), re-checks incomplete ZSDIS days (< 92 intervals), and sends HA persistent notifications on auth, fetch, or low-balance issues.
 
 ## Authentication & Configuration
 
@@ -86,6 +86,7 @@ This app publishes **external statistics** directly into the Home Assistant Reco
 | `sensor.zsdis_yesterday_cost` | Yesterday's estimated cost in EUR |
 | `sensor.zsdis_monthly_consumption` | Most recent billed monthly consumption in kWh |
 | `sensor.zsdis_current_tariff` | Current tariff (`high` / `low`) based on HDO schedule |
+| `sensor.zsdis_twocaptcha_balance` | Remaining 2Captcha account balance in USD *(when `twocaptcha_api_key` is configured)* |
 | `sensor.zsdis_last_sync` | Timestamp of last successful sync |
 | `schedule.zsdis_nt_schedule` | Synced primary HDO schedule helper |
 | `schedule.zsdis_water_heater_schedule` | Synced water heater HDO schedule helper |
@@ -93,6 +94,7 @@ This app publishes **external statistics** directly into the Home Assistant Reco
 ## Troubleshooting
 
 - **Missing Energy Dashboard statistics after upgrading from 0.0.x:** Version `0.1.0` migrated from `sensor.zsdis_yesterday_*` recorder statistics to clean external statistics (`zsdis_diportal:consumption_*`). Update your Energy Dashboard Grid Consumption sources to select `zsdis_diportal:consumption_vt` and `zsdis_diportal:consumption_nt` (or `zsdis_diportal:consumption_total`), and optionally run with `force_reimport: true` once to backfill clean history.
+- **Automatic recovery & alerts:** If startup authentication fails (e.g. network not ready after a power outage), the app retries automatically with exponential backoff (`1m → 5m → 15m → 60m`) and raises a Home Assistant persistent notification until resolved. Days with fewer than 92 intervals are automatically re-checked on the next run (within 7 days), and HDO schedules fall back to `/data/hdo_cache.json` if `www.zsdis.sk` is temporarily unavailable.
 - **Debugging API payloads:** Set `log_level: debug` in Configuration to temporarily store raw portal responses in `/data/raw/` (automatically pruned after 7 days).
 
 ## Privacy & Security
