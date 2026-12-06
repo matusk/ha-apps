@@ -131,3 +131,33 @@ async def test_update_twocaptcha_balance_low_and_ok(tmp_path, monkeypatch):
     bal = await main.update_twocaptcha_balance(client, ha, state)
     assert bal == 3.50
     ha.dismiss_persistent_notification.assert_called_with(main.BALANCE_NOTIFICATION_ID)
+
+
+@pytest.mark.asyncio
+async def test_sleep_until_next_run_wakes_on_manual_sync_event():
+    tz = ZoneInfo("Europe/Bratislava")
+    client = MagicMock()
+    stop_event = asyncio.Event()
+    wake_event = asyncio.Event()
+
+    async def fire_wake():
+        await asyncio.sleep(0.05)
+        wake_event.set()
+
+    trigger_task = asyncio.create_task(fire_wake())
+    with patch("main._now_local", return_value=datetime(2026, 12, 6, 10, 0, 0, tzinfo=tz)):
+        should_run = await asyncio.wait_for(
+            main.sleep_until_next_run(
+                target_hour=7,
+                client=client,
+                keep_alive=False,
+                randomise_minute=False,
+                stop_event=stop_event,
+                wake_event=wake_event,
+            ),
+            timeout=2.0,
+        )
+    await trigger_task
+
+    assert should_run is True
+    assert wake_event.is_set() is True

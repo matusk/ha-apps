@@ -4,6 +4,7 @@ Home Assistant integration — publishes sensor states, schedule helpers,
 and external statistics via the HA Supervisor REST and WebSocket APIs.
 """
 
+import asyncio
 import logging
 import os
 import urllib.parse
@@ -20,6 +21,7 @@ HA_BASE = 'http://supervisor/core'
 HA_WS_URL = 'ws://supervisor/core/api/websocket'
 
 STATISTICS_CHUNK_SIZE = 2000
+SYNC_EVENT_NAME = 'zsdis_diportal_sync'
 
 STATISTIC_CONFIG = {
     'total_kwh': {
@@ -664,6 +666,76 @@ class HomeAssistantIntegration:
             success = success and ok
 
         return success
+
+    async def listen_for_sync_events(
+        self,
+        sync_event: asyncio.Event,
+        stop_event: asyncio.Event,
+        event_type: str = SYNC_EVENT_NAME,
+        reconnect_delay: float = 15.0,
+    ) -> None:
+        """
+        Subscribe to a Home Assistant custom event via WebSocket and set *sync_event*
+        whenever the event is fired, waking up the daily loop for an immediate sync.
+        """
+        if not self.token:
+            return
+
+        while not stop_event.is_set():
+            try:
+                session = await self._get_session()
+                async with session.ws_connect(HA_WS_URL, heartbeat=30.0) as ws:
+                    await ws.receive_json()
+                    await ws.send_json({"type": "auth", "access_token": self.token})
+                    auth_msg = await ws.receive_json()
+                    if auth_msg.get('type') != 'auth_ok':
+                        logger.warning(f"WS event listener auth failed: {auth_msg}")
+                        raise RuntimeError("WS auth failed")
+
+                    await ws.send_json({
+                        "id": 1,
+                        "type": "subscribe_events",
+                        "event_type": event_type,
+                    })
+                    sub_resp = await ws.receive_json()
+                    if not sub_resp.get('success'):
+                        logger.warning(f"WS event subscription failed: {sub_resp}")
+                        raise RuntimeError("WS subscribe failed")
+
+                    logger.info(f"Listening for HA event '{event_type}' for manual sync")
+                    while not stop_event.is_set():
+                        try:
+                            msg = await asyncio.wait_for(ws.receive(), timeout=5.0)
+                        except asyncio.TimeoutError:
+                            continue
+
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            msg_data = msg.json()
+                            if (
+                                msg_data.get('type') == 'event'
+                                and (msg_data.get('event') or {}).get('event_type') == event_type
+                            ):
+                                logger.info(
+                                    f"Received Home Assistant event '{event_type}' — triggering sync"
+                                )
+                                sync_event.set()
+                        elif msg.type in (
+                            aiohttp.WSMsgType.CLOSED,
+                            aiohttp.WSMsgType.CLOSING,
+                            aiohttp.WSMsgType.ERROR,
+                        ):
+                            break
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.debug(f"Sync event listener reconnecting after error: {e}")
+
+            if stop_event.is_set():
+                break
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=reconnect_delay)
+            except asyncio.TimeoutError:
+                continue
 
     # ─── External Recorder Statistics ─────────────────────────────────────────
 

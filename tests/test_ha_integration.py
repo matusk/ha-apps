@@ -1,8 +1,10 @@
+import asyncio
 import sys
 from datetime import datetime, time, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "zsdis_diportal_client"))
@@ -192,3 +194,55 @@ async def test_persistent_notifications_and_balance_sensor():
     assert state_val == 2.35
     assert attrs["unit_of_measurement"] == "USD"
     assert attrs["device_class"] == "monetary"
+
+
+@pytest.mark.asyncio
+async def test_listen_for_sync_events_sets_sync_event():
+    ha = HomeAssistantIntegration()
+    ha.token = "dummy"
+
+    sync_event = asyncio.Event()
+    stop_event = asyncio.Event()
+
+    event_msg = MagicMock()
+    event_msg.type = aiohttp.WSMsgType.TEXT
+    event_msg.json = MagicMock(
+        return_value={
+            "id": 1,
+            "type": "event",
+            "event": {"event_type": "zsdis_diportal_sync"},
+        }
+    )
+
+    ws = MagicMock()
+    ws.send_json = AsyncMock()
+    ws.receive_json = AsyncMock(
+        side_effect=[
+            {"type": "auth_required"},
+            {"type": "auth_ok"},
+            {"id": 1, "type": "result", "success": True},
+        ]
+    )
+
+    async def fake_receive():
+        stop_event.set()
+        return event_msg
+
+    ws.receive = fake_receive
+    ws_ctx = MagicMock()
+    ws_ctx.__aenter__ = AsyncMock(return_value=ws)
+    ws_ctx.__aexit__ = AsyncMock(return_value=False)
+
+    mock_session = MagicMock()
+    mock_session.closed = False
+    mock_session.ws_connect = MagicMock(return_value=ws_ctx)
+    ha._session = mock_session
+
+    await ha.listen_for_sync_events(sync_event, stop_event, reconnect_delay=0.01)
+
+    assert sync_event.is_set() is True
+    assert ws.send_json.call_args_list[1].args[0] == {
+        "id": 1,
+        "type": "subscribe_events",
+        "event_type": "zsdis_diportal_sync",
+    }

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0] - 2026-12-06
+
+### Added
+- **On-demand manual sync via Home Assistant event** — listens for the custom `zsdis_diportal_sync` event on the HA WebSocket bus to trigger an immediate sync from any dashboard button or automation without restarting the app.
+- **Multi-delivery-point discovery logging** — when an account has multiple ZSDIS delivery points and `delivery_point_id` is unset, `auto_discover_ids()` logs all discovered delivery point IDs and metadata on startup so you can easily pick a specific one.
+- **Roadmap ([ROADMAP.md](./ROADMAP.md))** — documented future ideas including offline `cost_*` recalculation from Recorder statistics and community-gated PV export support.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added

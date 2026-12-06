@@ -187,6 +187,48 @@ async def _sleep_interruptible(
         return False
 
 
+async def _sleep_wait_events(
+    seconds: float,
+    stop_event: Optional[asyncio.Event] = None,
+    wake_event: Optional[asyncio.Event] = None,
+) -> str:
+    """
+    Sleep up to *seconds*, returning 'stopped', 'wake', or 'timeout'.
+    """
+    if stop_event and stop_event.is_set():
+        return 'stopped'
+    if wake_event and wake_event.is_set():
+        return 'wake'
+    if seconds <= 0:
+        return 'timeout'
+    if wake_event is None:
+        return 'stopped' if await _sleep_interruptible(seconds, stop_event) else 'timeout'
+
+    tasks: dict[str, asyncio.Task] = {
+        'wake': asyncio.create_task(wake_event.wait()),
+    }
+    if stop_event is not None:
+        tasks['stop'] = asyncio.create_task(stop_event.wait())
+
+    done, pending = await asyncio.wait(
+        tasks.values(),
+        timeout=seconds,
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    for task in pending:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    if not done:
+        return 'timeout'
+    if 'stop' in tasks and tasks['stop'] in done:
+        return 'stopped'
+    return 'wake'
+
+
 def compute_next_run(
     target_hour: int,
     now: Optional[datetime] = None,
@@ -231,12 +273,13 @@ async def sleep_until_next_run(
     randomise_minute: bool = True,
     min_date: Optional[date] = None,
     stop_event: Optional[asyncio.Event] = None,
+    wake_event: Optional[asyncio.Event] = None,
 ) -> bool:
     """
-    Sleep until the next occurrence of *target_hour*.
+    Sleep until the next occurrence of *target_hour*, or return early on *wake_event*.
 
-    Returns True if woken normally for the scheduled run, or False if cancelled
-    via *stop_event*.
+    Returns True if woken normally (or manually via *wake_event*), or False if
+    cancelled via *stop_event*.
     """
     now = _now_local()
     next_run, minute_label = compute_next_run(
@@ -253,12 +296,14 @@ async def sleep_until_next_run(
     )
 
     if not keep_alive:
-        stopped = await _sleep_interruptible(total_wait, stop_event)
-        return not stopped
+        outcome = await _sleep_wait_events(total_wait, stop_event, wake_event)
+        return outcome != 'stopped'
 
     while True:
         if stop_event and stop_event.is_set():
             return False
+        if wake_event and wake_event.is_set():
+            return True
 
         now = _now_local()
         wait_seconds = (next_run - now).total_seconds()
@@ -267,8 +312,11 @@ async def sleep_until_next_run(
 
         ping_interval = random.randint(1200, 2400)
         if wait_seconds > ping_interval:
-            if await _sleep_interruptible(ping_interval, stop_event):
+            outcome = await _sleep_wait_events(ping_interval, stop_event, wake_event)
+            if outcome == 'stopped':
                 return False
+            if outcome == 'wake':
+                return True
             logger.debug(
                 f"Pinging ZSDIS portal to keep session alive (slept {ping_interval // 60}m)..."
             )
@@ -277,8 +325,8 @@ async def sleep_until_next_run(
                 if not await client.ensure_authenticated():
                     return True
         else:
-            stopped = await _sleep_interruptible(wait_seconds, stop_event)
-            return not stopped
+            outcome = await _sleep_wait_events(wait_seconds, stop_event, wake_event)
+            return outcome != 'stopped'
 
 
 # ─── Core tasks ───────────────────────────────────────────────────────────────
@@ -672,6 +720,8 @@ async def main() -> None:
         water_heater_code=config.get('hdo_water_heater', ''),
     )
     watchdog_task: Optional[asyncio.Task] = None
+    sync_listener_task: Optional[asyncio.Task] = None
+    sync_now_event = asyncio.Event()
 
     try:
         # ── Force Re-import ──
@@ -758,9 +808,12 @@ async def main() -> None:
                     break
                 current += timedelta(days=1)
 
-        # ── Start background watchdog for tariff updates & HA restarts ──
+        # ── Start background watchdog & manual sync event listener ──
         watchdog_task = asyncio.create_task(
             tariff_and_sensor_watchdog(ha, parser, config, state, stop_event)
+        )
+        sync_listener_task = asyncio.create_task(
+            ha.listen_for_sync_events(sync_now_event, stop_event)
         )
 
         # ── Main loop: run once daily at update_hour (configurable minute) ──
@@ -780,9 +833,15 @@ async def main() -> None:
                 randomise_minute=randomise_run_minute,
                 min_date=min_next_date,
                 stop_event=stop_event,
+                wake_event=sync_now_event,
             )
             if not should_run or stop_event.is_set():
                 break
+
+            manual_trigger = sync_now_event.is_set()
+            if manual_trigger:
+                sync_now_event.clear()
+                logger.info("Manual sync triggered via HA event 'zsdis_diportal_sync'")
 
             run_date = _now_local().date()
             logger.info("=" * 40)
@@ -883,16 +942,18 @@ async def main() -> None:
                         ),
                     )
 
-            min_next_date = run_date + timedelta(days=1)
+            if not manual_trigger:
+                min_next_date = run_date + timedelta(days=1)
 
     finally:
         stop_event.set()
-        if watchdog_task and not watchdog_task.done():
-            watchdog_task.cancel()
-            try:
-                await watchdog_task
-            except asyncio.CancelledError:
-                pass
+        for bg_task in (watchdog_task, sync_listener_task):
+            if bg_task and not bg_task.done():
+                bg_task.cancel()
+                try:
+                    await bg_task
+                except asyncio.CancelledError:
+                    pass
         await client.close()
         await parser.close()
         await ha.close()
