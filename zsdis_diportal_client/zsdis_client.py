@@ -1,62 +1,100 @@
 #!/usr/bin/env python3
 """
-ZSDIS Diportal Client — handles authentication and data fetching from www.diportal.sk
-Uses cookie-based session management; cookies must be bootstrapped manually.
+ZSDIS Diportal Client — handles authentication and data fetching from www.diportal.sk.
+Supports automated login via 2Captcha v2 API and manual cookie bootstrap.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
-import ssl
 import os
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Optional
-import hashlib
-from http.cookiejar import MozillaCookieJar
+
 import aiohttp
 
 logger = logging.getLogger(__name__)
 
 BASE_URL = 'https://www.diportal.sk'
 SESSION_FILE = Path(os.environ.get('SESSION_FILE', '/data/session.json'))
+RAW_DATA_DIR = Path(os.environ.get('RAW_DATA_DIR', '/data/raw'))
 
 INTERVAL_DATA_API = f'{BASE_URL}/portal/api/interval-data/getProfileData'
-METERING_POINTS_API = f'{BASE_URL}/portal/api/customer/odbernemesta'
 MONTHLY_CONSUMPTION_API = f'{BASE_URL}/portal/api/history-consumption/list'
+TWOCAPTCHA_CREATE_TASK_URL = 'https://api.2captcha.com/createTask'
+TWOCAPTCHA_GET_RESULT_URL = 'https://api.2captcha.com/getTaskResult'
+ZSDIS_RECAPTCHA_SITE_KEY = '6LfdaLUZAAAAAHCVziF1iDFvmCxAjlIP1xF6pjHg'
 
-
-def _make_ssl_ctx() -> ssl.SSLContext:
-    """Create an SSL context that accepts the diportal.sk self-signed cert."""
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+RAW_RETENTION_DAYS = 7
 
 
 class ZSDISClient:
+    """Async HTTP client for ZSDIS diportal.sk."""
+
     def __init__(
-        self, 
-        cookie_string: str,
+        self,
+        cookie_string: str = "",
         twocaptcha_api_key: str = "",
         portal_username: str = "",
-        portal_password: str = ""
+        portal_password: str = "",
+        business_partner_id: str = "",
+        delivery_point_id: str = "",
+        business_role_id: str = "KZ",
+        source: str = "KOC",
     ):
         self.cookie_string = (cookie_string or "").strip()
         self.twocaptcha_api_key = (twocaptcha_api_key or "").strip()
         self.portal_username = (portal_username or "").strip()
         self.portal_password = (portal_password or "").strip()
-        self.cookies: dict = {}
-        self.config_cookie_hash = hashlib.sha256(self.cookie_string.encode('utf-8')).hexdigest() if self.cookie_string else ""
-        self.saved_hash = None
+        self.business_partner_id = (business_partner_id or "").strip()
+        self.delivery_point_id = (delivery_point_id or "").strip()
+        self.business_role_id = (business_role_id or "KZ").strip() or "KZ"
+        self.source = (source or "KOC").strip() or "KOC"
+
+        self.cookies: dict[str, str] = {}
+        self.config_cookie_hash = (
+            hashlib.sha256(self.cookie_string.encode('utf-8')).hexdigest()
+            if self.cookie_string
+            else ""
+        )
+        self.saved_hash: Optional[str] = None
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    def set_ids(
+        self,
+        business_partner_id: str,
+        delivery_point_id: str,
+        business_role_id: str = "KZ",
+    ) -> None:
+        """Store discovered or configured ZSDIS identifiers on this client."""
+        self.business_partner_id = (business_partner_id or "").strip()
+        self.delivery_point_id = (delivery_point_id or "").strip()
+        self.business_role_id = (business_role_id or "KZ").strip() or "KZ"
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        """Return a reusable aiohttp ClientSession with default TLS verification."""
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                cookie_jar=aiohttp.DummyCookieJar(),
+                timeout=aiohttp.ClientTimeout(total=20),
+            )
+        return self._session
+
+    async def close(self) -> None:
+        """Close the reusable HTTP session if open."""
+        if self._session and not self._session.closed:
+            await self._session.close()
+            self._session = None
 
     # ─── Session persistence ──────────────────────────────────────────────────
 
     def _load_session(self) -> bool:
-        """Load persisted cookies and hash from /data/session.json."""
+        """Load persisted cookies and hash from session.json."""
         if SESSION_FILE.exists():
             try:
-                data = json.loads(SESSION_FILE.read_text())
+                data = json.loads(SESSION_FILE.read_text(encoding='utf-8'))
                 self.cookies = data.get('cookies', {})
                 self.saved_hash = data.get('config_cookie_hash', "")
                 logger.info(f"Session loaded ({len(self.cookies)} cookies)")
@@ -65,21 +103,33 @@ class ZSDISClient:
                 logger.error(f"Failed to load session: {e}")
         return False
 
-    def _save_session(self):
+    def _save_session(self) -> None:
+        """Persist current cookies to session.json with restrictive permissions."""
         SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
-        SESSION_FILE.write_text(json.dumps({
-            'cookies': self.cookies,
-            'config_cookie_hash': self.config_cookie_hash,
-            'saved_at': datetime.now().isoformat(),
-        }, indent=2))
-        os.chmod(SESSION_FILE, 0o600)  # owner-read/write only
+        SESSION_FILE.write_text(
+            json.dumps(
+                {
+                    'cookies': self.cookies,
+                    'config_cookie_hash': self.config_cookie_hash,
+                    'saved_at': datetime.now().isoformat(),
+                },
+                indent=2,
+            ),
+            encoding='utf-8',
+        )
+        try:
+            os.chmod(SESSION_FILE, 0o600)
+        except OSError:
+            pass
         logger.info("Session saved to session.json")
 
-    def _parse_cookie_string(self, raw: str) -> dict:
-        parsed = {}
+    def _parse_cookie_string(self, raw: str) -> dict[str, str]:
+        """Parse a raw HTTP Cookie header string into a key-value dict."""
+        parsed: dict[str, str] = {}
         for chunk in raw.split(';'):
             chunk = chunk.strip()
-            if not chunk: continue
+            if not chunk:
+                continue
             if '=' in chunk:
                 k, v = chunk.split('=', 1)
                 parsed[k.strip()] = v.strip()
@@ -88,12 +138,11 @@ class ZSDISClient:
         return parsed
 
     def _try_bootstrap_from_config(self) -> bool:
+        """Load cookies from config if present and not already known-expired."""
         if not self.cookie_string:
             return False
 
         if self.config_cookie_hash == self.saved_hash and self.cookies:
-            # The string in config hasn't changed. If we are calling this,
-            # it means the session is expired, so re-parsing the same string won't help.
             return False
 
         parsed = self._parse_cookie_string(self.cookie_string)
@@ -112,7 +161,7 @@ class ZSDISClient:
     def _build_cookie_header(self) -> str:
         return '; '.join(f'{k}={v}' for k, v in self.cookies.items())
 
-    def _base_headers(self) -> dict:
+    def _base_headers(self) -> dict[str, str]:
         """Standard headers for all diportal API requests."""
         return {
             'User-Agent': (
@@ -137,8 +186,11 @@ class ZSDISClient:
     async def is_session_valid(self) -> bool:
         """
         Check if current cookies give an authenticated portal session.
-        A 200, 400, or 417 response means auth worked (unauthed returns 302/401).
+        A 200, 400, or 417 response means auth worked (unauthed returns 302/401/403/405).
         """
+        if not self.cookies:
+            return False
+
         payload = {
             "filter": {
                 "deliveryPointId": "dummy",
@@ -148,38 +200,37 @@ class ZSDISClient:
                 "loadProfileRoles": True,
             },
             "businessPartnerId": "dummy",
-            "businessRoleId": "KZ",
-            "source": "KOC",
+            "businessRoleId": self.business_role_id,
+            "source": self.source,
         }
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    INTERVAL_DATA_API,
-                    headers=self._base_headers(),
-                    json=payload,
-                    ssl=_make_ssl_ctx(),
-                    allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=10),
-                ) as resp:
-                    logger.debug(f"Session check: HTTP {resp.status}")
-                    if resp.status in (200, 400, 417):
-                        logger.info(f"Session valid (HTTP {resp.status})")
-                        return True
-                    elif resp.status in (302, 401, 403, 405):
-                        logger.info(f"Session expired (HTTP {resp.status})")
-                        return False
-                    else:
-                        logger.warning(f"Session check unexpected status: {resp.status}")
-                        return False
+            session = await self._get_session()
+            async with session.post(
+                INTERVAL_DATA_API,
+                headers=self._base_headers(),
+                json=payload,
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                logger.debug(f"Session check: HTTP {resp.status}")
+                if resp.status in (200, 400, 417):
+                    logger.info(f"Session valid (HTTP {resp.status})")
+                    return True
+                if resp.status in (302, 401, 403, 405):
+                    logger.info(f"Session expired (HTTP {resp.status})")
+                    return False
+                logger.warning(f"Session check unexpected status: {resp.status}")
+                return False
         except Exception as e:
             logger.error(f"Session check error: {e}")
         return False
 
     async def ensure_authenticated(self) -> bool:
         """
-        Ensures a valid session using a priority cascade:
-        1. Existing /data/session.json
+        Ensure a valid session using:
+        1. Existing session.json
         2. cookie_string from configuration UI
+        3. Automated login via 2Captcha v2 API
         """
         if self._load_session() and await self.is_session_valid():
             logger.info("Existing session is valid")
@@ -193,14 +244,13 @@ class ZSDISClient:
             logger.info("Attempting auto-login via 2Captcha...")
             if await self._perform_auto_login():
                 return True
-            else:
-                logger.error("Auto-login failed.")
+            logger.error("Auto-login failed.")
 
         logger.warning(
             "Session is expired or missing. Steps to get fresh cookies:\n"
-            " 1. Open Chrome → go to https://www.diportal.sk\n"
+            " 1. Open Chrome -> go to https://www.diportal.sk\n"
             " 2. Log in manually\n"
-            " 3. Press F12 to open Developer Tools → Network tab\n"
+            " 3. Press F12 to open Developer Tools -> Network tab\n"
             " 4. Refresh the page and click on a request to diportal.sk\n"
             " 5. Find 'Cookie:' under Request Headers, right-click -> Copy Value\n"
             " 6. Paste it into the 'cookie_string' field in the Add-on Configuration\n"
@@ -209,204 +259,249 @@ class ZSDISClient:
         return False
 
     async def wait_for_bootstrap_and_authenticate(self) -> bool:
-        """Block forever since recovery requires a config change and restart."""
+        """Block until stopped since manual cookie recovery requires a config restart."""
         logger.info("Waiting for add-on restart with new cookie_string...")
         while True:
             await asyncio.sleep(3600)
 
-    # ─── Auto-Login via 2Captcha ──────────────────────────────────────────────
+    # ─── Auto-Login via 2Captcha v2 ───────────────────────────────────────────
 
     async def _solve_captcha(self) -> Optional[str]:
-        site_key = "6LfdaLUZAAAAAHCVziF1iDFvmCxAjlIP1xF6pjHg"
-        url = BASE_URL
-        api_url = "https://2captcha.com/in.php"
-        res_url = "https://2captcha.com/res.php"
-        
+        """Solve ZSDIS invisible reCAPTCHA via the 2Captcha JSON v2 API."""
+        create_payload = {
+            "clientKey": self.twocaptcha_api_key,
+            "task": {
+                "type": "RecaptchaV2TaskProxyless",
+                "websiteURL": BASE_URL,
+                "websiteKey": ZSDIS_RECAPTCHA_SITE_KEY,
+                "isInvisible": True,
+            },
+        }
+
         try:
-            async with aiohttp.ClientSession() as session:
-                params = {
-                    "key": self.twocaptcha_api_key,
-                    "method": "userrecaptcha",
-                    "googlekey": site_key,
-                    "pageurl": url,
-                    "json": 1,
-                    "invisible": 1
-                }
-                async with session.post(api_url, data=params, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                    res = await resp.json()
-                    if res.get("status") != 1:
-                        logger.error(f"2Captcha submission failed: {res}")
+            session = await self._get_session()
+            async with session.post(
+                TWOCAPTCHA_CREATE_TASK_URL,
+                json=create_payload,
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as resp:
+                res = await resp.json(content_type=None)
+                if res.get("errorId") != 0:
+                    logger.error(
+                        f"2Captcha task creation failed: "
+                        f"{res.get('errorCode')} — {res.get('errorDescription')}"
+                    )
+                    return None
+                task_id = res.get("taskId")
+                if not task_id:
+                    logger.error("2Captcha createTask returned no taskId")
+                    return None
+
+            logger.info(f"2Captcha task submitted (ID: {task_id}). Waiting 15s before polling...")
+            await asyncio.sleep(15)
+
+            result_payload = {
+                "clientKey": self.twocaptcha_api_key,
+                "taskId": task_id,
+            }
+
+            for _ in range(24):  # Poll up to 24 times (120 seconds)
+                async with session.post(
+                    TWOCAPTCHA_GET_RESULT_URL,
+                    json=result_payload,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as resp:
+                    res = await resp.json(content_type=None)
+                    if res.get("errorId") != 0:
+                        logger.error(
+                            f"2Captcha failed: {res.get('errorCode')} — {res.get('errorDescription')}"
+                        )
                         return None
-                    request_id = res.get("request")
-                
-                logger.info(f"2Captcha task submitted (ID: {request_id}). Waiting 15s before polling...")
-                await asyncio.sleep(15)
-                
-                poll_params = {
-                    "key": self.twocaptcha_api_key,
-                    "action": "get",
-                    "id": request_id,
-                    "json": 1
-                }
-                
-                for _ in range(24):  # Poll up to 24 times (120 seconds)
-                    async with session.get(res_url, params=poll_params, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                        res = await resp.json()
-                        if res.get("status") == 1:
+                    status = res.get("status")
+                    if status == "ready":
+                        token = (res.get("solution") or {}).get("gRecaptchaResponse")
+                        if token:
                             logger.info("2Captcha solved successfully!")
-                            return res.get("request")
-                        elif res.get("request") == "CAPCHA_NOT_READY":
-                            await asyncio.sleep(5)
-                        else:
-                            logger.error(f"2Captcha failed: {res}")
-                            return None
-                            
-                logger.error("2Captcha timeout (took too long to solve).")
-                return None
+                            return token
+                        logger.error("2Captcha ready response missing gRecaptchaResponse")
+                        return None
+                    if status == "processing":
+                        await asyncio.sleep(5)
+                    else:
+                        logger.error(f"2Captcha unexpected status: {status}")
+                        return None
+
+            logger.error("2Captcha timeout (took too long to solve).")
+            return None
         except Exception as e:
             logger.error(f"2Captcha error: {e}")
             return None
 
     async def _perform_auto_login(self) -> bool:
+        """Log into diportal.sk using credentials and solved reCAPTCHA token."""
         token = await self._solve_captcha()
         if not token:
             return False
-            
+
         login_url = f"{BASE_URL}/portal/api/security/login"
         payload = {
             "userId": self.portal_username,
             "password": self.portal_password,
-            "invisibleRecaptchaResponse": token
+            "invisibleRecaptchaResponse": token,
         }
-        
+
         try:
-            # We use a fresh session to cleanly capture the Set-Cookie headers
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
+            # Use a temporary session with an active CookieJar to capture Set-Cookie headers.
+            async with aiohttp.ClientSession() as login_session:
+                async with login_session.post(
                     login_url,
                     json=payload,
                     headers={
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                        'User-Agent': (
+                            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                            'AppleWebKit/537.36 (KHTML, like Gecko) '
+                            'Chrome/120.0.0.0 Safari/537.36'
+                        ),
                         'Accept': 'application/json, text/plain, */*',
                         'Origin': BASE_URL,
                         'Referer': f'{BASE_URL}/portal/',
                         'Content-Type': 'application/json',
                     },
-                    ssl=_make_ssl_ctx(),
                     allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=15)
+                    timeout=aiohttp.ClientTimeout(total=15),
                 ) as resp:
                     if resp.status == 200:
-                        # Extract cookies set by the portal
-                        cookies = session.cookie_jar.filter_cookies(login_url)
+                        cookies = login_session.cookie_jar.filter_cookies(login_url)
                         if cookies:
-                            self.cookies = {name: cookie.value for name, cookie in cookies.items()}
+                            self.cookies = {
+                                name: cookie.value for name, cookie in cookies.items()
+                            }
                             self._save_session()
                             logger.info("Auto-login successful, cookies extracted and saved!")
                             return True
-                        else:
-                            logger.error("Auto-login returned 200 but no cookies were found.")
+                        logger.error("Auto-login returned 200 but no cookies were found.")
                     else:
                         text = await resp.text()
-                        # Truncate to avoid leaking credentials if the portal echoes back the request
                         preview = text[:200].replace('\n', ' ') if text else '(empty)'
                         logger.error(f"Auto-login failed. HTTP {resp.status} — {preview}")
         except Exception as e:
             logger.error(f"Auto-login exception: {e}")
-            
+
         return False
 
     # ─── ID Discovery ─────────────────────────────────────────────────────────
 
-    async def auto_discover_ids(self) -> tuple[Optional[str], Optional[str]]:
+    async def auto_discover_ids(self) -> tuple[Optional[str], Optional[str], str]:
         """
-        Fetch metering points from the new portal API and return
-        (business_partner_id, delivery_point_id) for the first found entry.
-        Returns (None, None) on failure.
+        Fetch metering points from the portal API and return
+        (business_partner_id, delivery_point_id, business_role_id) for the first entry.
+        Also stores discovered IDs on self. Returns (None, None, 'KZ') on failure.
         """
         try:
-            async with aiohttp.ClientSession() as session:
-                # Step 1: Get Business Partner ID
-                bp_api = f'{BASE_URL}/portal/api/commons/getBusinessPartnersForUser'
-                logger.debug("Auto-discovery step 1: Fetching business partners")
-                async with session.get(
-                    bp_api,
-                    headers=self._base_headers(),
-                    ssl=_make_ssl_ctx(),
-                    timeout=aiohttp.ClientTimeout(total=15),
-                ) as resp:
-                    if resp.status != 200:
-                        logger.error(f"BP discovery failed: HTTP {resp.status}")
-                        return None, None
-                        
-                    data = await resp.json(content_type=None)
-                    bps = data.get('data', [])
-                    if not bps:
-                        logger.error("BP discovery: no business partners returned")
-                        return None, None
-                        
-                    # Find the first valid BP
-                    bp_id = None
-                    bp_role = 'KZ'
-                    for bp in bps:
-                        if bp.get('businessPartnerId'):
-                            bp_id = str(bp['businessPartnerId'])
-                            # Usually KZ, but we can extract it if present
-                            if bp.get('businessRoleIds') and len(bp['businessRoleIds']) > 0:
-                                bp_role = bp['businessRoleIds'][0]
-                            break
-                            
-                    if not bp_id:
-                        logger.error("BP discovery: businessPartnerId not found in response")
-                        return None, None
-                        
-                # Step 2: Get Delivery Point ID for that BP
-                dp_api = f'{BASE_URL}/portal/api/delivery-points-list/loadDeliveryPoints'
-                payload = {
-                    "filter": {
-                        "onlyActive": True,
-                        "smartMeterEnabled": None,
-                        "dateFrom": "",
-                        "dateTo": ""
-                    },
-                    "businessPartnerId": bp_id,
-                    "businessRoleId": bp_role
-                }
-                
-                logger.debug(f"Auto-discovery step 2: Fetching delivery points for BP {bp_id}")
-                async with session.post(
-                    dp_api,
-                    headers=self._base_headers(),
-                    json=payload,
-                    ssl=_make_ssl_ctx(),
-                    timeout=aiohttp.ClientTimeout(total=15),
-                ) as resp:
-                    if resp.status != 200:
-                        logger.error(f"DP discovery failed: HTTP {resp.status}")
-                        return None, None
-                        
-                    data = await resp.json(content_type=None)
-                    points = data.get('data', [])
-                    if not points:
-                        logger.error("DP discovery: no delivery points returned")
-                        return None, None
-                        
-                    dp_id = None
-                    for point in points:
-                        if point.get('deliveryPointId'):
-                            dp_id = str(point['deliveryPointId'])
-                            break
-                            
-                    if bp_id and dp_id:
-                        logger.info(f"Discovered: businessPartnerId={bp_id}, deliveryPointId={dp_id}")
-                        return bp_id, dp_id
-                        
-                    logger.error("DP discovery: deliveryPointId not found in response")
-                    return None, None
-                    
+            session = await self._get_session()
+            bp_api = f'{BASE_URL}/portal/api/commons/getBusinessPartnersForUser'
+            logger.debug("Auto-discovery step 1: Fetching business partners")
+            async with session.get(
+                bp_api,
+                headers=self._base_headers(),
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as resp:
+                if resp.status != 200:
+                    logger.error(f"BP discovery failed: HTTP {resp.status}")
+                    return None, None, 'KZ'
+
+                data = await resp.json(content_type=None)
+                bps = data.get('data', [])
+                if not bps:
+                    logger.error("BP discovery: no business partners returned")
+                    return None, None, 'KZ'
+
+                bp_id: Optional[str] = None
+                bp_role = 'KZ'
+                for bp in bps:
+                    if bp.get('businessPartnerId'):
+                        bp_id = str(bp['businessPartnerId'])
+                        role_ids = bp.get('businessRoleIds')
+                        if role_ids:
+                            bp_role = str(role_ids[0])
+                        break
+
+                if not bp_id:
+                    logger.error("BP discovery: businessPartnerId not found in response")
+                    return None, None, 'KZ'
+
+            dp_api = f'{BASE_URL}/portal/api/delivery-points-list/loadDeliveryPoints'
+            payload = {
+                "filter": {
+                    "onlyActive": True,
+                    "smartMeterEnabled": None,
+                    "dateFrom": "",
+                    "dateTo": "",
+                },
+                "businessPartnerId": bp_id,
+                "businessRoleId": bp_role,
+            }
+
+            logger.debug(f"Auto-discovery step 2: Fetching delivery points for BP {bp_id}")
+            async with session.post(
+                dp_api,
+                headers=self._base_headers(),
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as resp:
+                if resp.status != 200:
+                    logger.error(f"DP discovery failed: HTTP {resp.status}")
+                    return None, None, bp_role
+
+                data = await resp.json(content_type=None)
+                points = data.get('data', [])
+                if not points:
+                    logger.error("DP discovery: no delivery points returned")
+                    return None, None, bp_role
+
+                dp_id: Optional[str] = None
+                for point in points:
+                    if point.get('deliveryPointId'):
+                        dp_id = str(point['deliveryPointId'])
+                        break
+
+                if bp_id and dp_id:
+                    self.set_ids(bp_id, dp_id, bp_role)
+                    logger.info(
+                        f"Discovered: businessPartnerId={bp_id}, "
+                        f"deliveryPointId={dp_id}, businessRoleId={bp_role}"
+                    )
+                    return bp_id, dp_id, bp_role
+
+                logger.error("DP discovery: deliveryPointId not found in response")
+                return None, None, bp_role
+
         except Exception as e:
             logger.error(f"ID discovery error: {e}")
-            return None, None
+            return None, None, 'KZ'
+
+    # ─── Raw response debugging ───────────────────────────────────────────────
+
+    def _save_raw_debug_response(self, date_str: str, data: dict) -> None:
+        """Save raw API response only in DEBUG mode and prune files older than 7 days."""
+        if not logger.isEnabledFor(logging.DEBUG):
+            return
+        try:
+            RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
+            (RAW_DATA_DIR / f'raw_response_{date_str}.json').write_text(
+                json.dumps(data, indent=2, ensure_ascii=False),
+                encoding='utf-8',
+            )
+            cutoff = datetime.now() - timedelta(days=RAW_RETENTION_DAYS)
+            for path in RAW_DATA_DIR.glob('raw_response_*.json'):
+                try:
+                    mtime = datetime.fromtimestamp(path.stat().st_mtime)
+                    if mtime < cutoff:
+                        path.unlink()
+                except OSError:
+                    pass
+        except OSError as e:
+            logger.debug(f"Failed saving raw debug response: {e}")
 
     # ─── Data fetching ────────────────────────────────────────────────────────
 
@@ -414,67 +509,64 @@ class ZSDISClient:
         self,
         target_date: date,
         hdo_nt_intervals: Optional[list] = None,
+        skip_session_check: bool = False,
     ) -> dict:
         """
         Fetch 15-minute interval data for a specific date.
-        Requires DELIVERY_POINT_ID and BUSINESS_PARTNER_ID env vars.
 
-        hdo_nt_intervals: list of (start_time, end_time) tuples when NT is active.
-        If provided, consumption is split into vt_kwh / nt_kwh using the HDO schedule.
-        If None, all consumption is reported as vt_kwh with nt_kwh = 0.
+        Requires business_partner_id and delivery_point_id to be set.
         """
-        if not await self.is_session_valid():
+        if not skip_session_check and not await self.is_session_valid():
             logger.error("Session expired, cannot fetch data")
             return {}
 
-        delivery_point_id = os.environ.get('DELIVERY_POINT_ID')
-        business_partner_id = os.environ.get('BUSINESS_PARTNER_ID')
-        business_role_id = os.environ.get('BUSINESS_ROLE_ID', 'KZ')
-        source = os.environ.get('SOURCE', 'KOC')
-
-        if not delivery_point_id or not business_partner_id:
-            logger.error("DELIVERY_POINT_ID or BUSINESS_PARTNER_ID missing from env")
+        if not self.delivery_point_id or not self.business_partner_id:
+            logger.error("delivery_point_id or business_partner_id missing on ZSDISClient")
             return {}
 
         date_str = target_date.strftime('%Y-%m-%d')
         payload = {
             "filter": {
-                "deliveryPointId": delivery_point_id,
+                "deliveryPointId": self.delivery_point_id,
                 "from": date_str,
                 "to": date_str,
                 "profileRole": None,
                 "loadProfileRoles": True,
             },
-            "businessPartnerId": business_partner_id,
-            "businessRoleId": business_role_id,
-            "source": source,
+            "businessPartnerId": self.business_partner_id,
+            "businessRoleId": self.business_role_id,
+            "source": self.source,
         }
 
         try:
-            async with aiohttp.ClientSession() as session:
+            session = await self._get_session()
+            for attempt in range(2):
                 logger.info(f"Fetching consumption for {date_str}")
                 async with session.post(
                     INTERVAL_DATA_API,
                     headers=self._base_headers(),
                     json=payload,
-                    ssl=_make_ssl_ctx(),
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=20),
                 ) as resp:
                     if resp.status == 200:
                         data = await resp.json(content_type=None)
-                        # Save raw response for debugging
-                        raw_dir = Path('/data/raw')
-                        raw_dir.mkdir(parents=True, exist_ok=True)
-                        (raw_dir / f'raw_response_{date_str}.json').write_text(
-                            json.dumps(data, indent=2, ensure_ascii=False)
-                        )
+                        self._save_raw_debug_response(date_str, data)
                         return self._parse_profile_data(data, target_date, hdo_nt_intervals)
-                    else:
-                        logger.error(f"Failed to fetch data: HTTP {resp.status}")
+
+                    if resp.status in (302, 401, 403, 405) and attempt == 0:
+                        logger.warning(
+                            f"HTTP {resp.status} fetching {date_str} — attempting re-authentication..."
+                        )
+                        if await self.ensure_authenticated():
+                            continue
                         return {}
+
+                    logger.error(f"Failed to fetch data for {date_str}: HTTP {resp.status}")
+                    return {}
         except Exception as e:
             logger.error(f"Error fetching interval data: {e}")
-            return {}
+        return {}
 
     def _parse_profile_data(
         self,
@@ -483,15 +575,9 @@ class ZSDISClient:
         hdo_nt_intervals: Optional[list] = None,
     ) -> dict:
         """
-        Parse the raw JSON API response into HA-ready statistics.
+        Parse raw JSON API response into daily totals and 15-minute intervals.
 
-        The portal returns 15-minute intervals with measuredValue (kW) and,
-        at each full hour, an hourlyConsumption (kWh) summary field.
-        We use measuredValue * 0.25 for each interval to get per-slot kWh.
-
-        VT/NT split: if hdo_nt_intervals is provided, each interval's timestamp
-        is checked against the HDO schedule to classify as NT (low tariff) or VT
-        (high tariff). Otherwise all consumption is treated as VT.
+        Each 15-minute slot carries measuredValue (kW), so kWh = measuredValue * 0.25.
         """
         try:
             root = data.get('data', data)
@@ -515,15 +601,13 @@ class ZSDISClient:
                 logger.warning(f"No interval values found for {date_str}")
                 return {}
 
-            # Use the authoritative daily total if present
             total_kwh = float(day_entry.get('consumption') or 0.0)
-
             vt_kwh = 0.0
             nt_kwh = 0.0
-
             enriched_intervals = []
+
             for v in intervals:
-                kwh = float(v.get('measuredValue', 0.0)) * 0.25  # 15 min = 0.25 h
+                kwh = float(v.get('measuredValue', 0.0)) * 0.25
                 is_nt = False
                 if hdo_nt_intervals and v.get('measuredAt'):
                     slot_time = datetime.strptime(v['measuredAt'], '%H:%M:%S').time()
@@ -534,14 +618,13 @@ class ZSDISClient:
                         vt_kwh += kwh
                 else:
                     vt_kwh += kwh
-                
+
                 enriched_intervals.append({
                     'measuredAt': v.get('measuredAt'),
                     'kwh': kwh,
-                    'is_nt': is_nt
+                    'is_nt': is_nt,
                 })
 
-            # If authoritative total is missing, derive from intervals
             if total_kwh == 0.0:
                 total_kwh = vt_kwh + nt_kwh
 
@@ -561,36 +644,31 @@ class ZSDISClient:
         Fetch monthly aggregated consumption history for the current delivery point.
         Returns a list of monthly records, most recent first.
         """
-        delivery_point_id = os.environ.get('DELIVERY_POINT_ID')
-        business_partner_id = os.environ.get('BUSINESS_PARTNER_ID')
-
-        if not delivery_point_id or not business_partner_id:
-            logger.error("DELIVERY_POINT_ID or BUSINESS_PARTNER_ID missing from env")
+        if not self.delivery_point_id or not self.business_partner_id:
+            logger.error("delivery_point_id or business_partner_id missing on ZSDISClient")
             return []
 
         payload = {
-            "businessPartnerId": business_partner_id,
-            "businessRoleId": "KZ",
+            "businessPartnerId": self.business_partner_id,
+            "businessRoleId": self.business_role_id,
             "filter": {
-                "deliveryPointIds": [delivery_point_id],
+                "deliveryPointIds": [self.delivery_point_id],
             },
         }
 
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    MONTHLY_CONSUMPTION_API,
-                    headers=self._base_headers(),
-                    json=payload,
-                    ssl=_make_ssl_ctx(),
-                    allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=20),
-                ) as resp:
-                    if resp.status == 200:
-                        data = await resp.json(content_type=None)
-                        return data.get('data', {}).get('consumptionHistory', [])
-                    else:
-                        logger.warning(f"Monthly consumption fetch failed: HTTP {resp.status}")
+            session = await self._get_session()
+            async with session.post(
+                MONTHLY_CONSUMPTION_API,
+                headers=self._base_headers(),
+                json=payload,
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    return data.get('data', {}).get('consumptionHistory', [])
+                logger.warning(f"Monthly consumption fetch failed: HTTP {resp.status}")
         except Exception as e:
             logger.error(f"Error fetching monthly consumption: {e}")
 
@@ -603,10 +681,19 @@ class ZSDISClient:
         hdo_nt_intervals: Optional[list] = None,
     ) -> list:
         """Fetch data for a date range (for historical import). Rate-limited."""
+        if not await self.is_session_valid():
+            if not await self.ensure_authenticated():
+                logger.error("Cannot fetch range — authentication failed")
+                return []
+
         results = []
         current = from_date
         while current <= to_date:
-            data = await self.fetch_day(current, hdo_nt_intervals)
+            data = await self.fetch_day(
+                current,
+                hdo_nt_intervals,
+                skip_session_check=True,
+            )
             if data and data.get('total_kwh', 0) > 0:
                 results.append(data)
                 logger.info(
@@ -616,7 +703,7 @@ class ZSDISClient:
             else:
                 logger.debug(f"  {current}: no data / zero")
             current += timedelta(days=1)
-            await asyncio.sleep(1.5)  # be polite
+            await asyncio.sleep(1.5)
         return results
 
 

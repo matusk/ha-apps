@@ -1,0 +1,80 @@
+import sys
+from datetime import datetime, time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "zsdis_diportal_client"))
+
+from hdo_parser import HDOParser
+
+
+SAMPLE_HTML = """
+<script>
+var schedules = [
+  {code: '259', intervals: [{t_from: '00:30', t_to: '08:30'}, {t_from: '11:30', t_to: '21:30'}]},
+  {code: '246', intervals: [{t_from: '22:00', t_to: '06:00'}]}
+];
+</script>
+"""
+
+
+def test_parse_schedule_normal_and_overnight():
+    parser = HDOParser(primary_code="259", water_heater_code="246")
+    assert parser._parse_schedule(SAMPLE_HTML, "259") == [
+        (time(0, 30), time(8, 30)),
+        (time(11, 30), time(21, 30)),
+    ]
+    assert parser._parse_schedule(SAMPLE_HTML, "246") == [
+        (time(22, 0), time(6, 0)),
+    ]
+
+
+def test_parse_schedule_empty_and_regex_escape():
+    parser = HDOParser()
+    assert parser._parse_schedule(SAMPLE_HTML, "") == []
+    # Regex metacharacters in code must be escaped and not match arbitrary codes
+    assert parser._parse_schedule(SAMPLE_HTML, ".*") == []
+
+
+def test_is_tariff_active_and_next_switch():
+    parser = HDOParser(primary_code="259", water_heater_code="246")
+    tz = ZoneInfo("Europe/Bratislava")
+
+    # Active NT window
+    active, next_sw = parser._is_tariff_active(
+        [(time(0, 30), time(8, 30)), (time(11, 30), time(21, 30))],
+        check_time=datetime(2026, 6, 15, 13, 0, tzinfo=tz),
+    )
+    assert active is True
+    assert next_sw == "21:30"
+
+    # Inactive (VT) window -> next switch is 11:30
+    active, next_sw = parser._is_tariff_active(
+        [(time(0, 30), time(8, 30)), (time(11, 30), time(21, 30))],
+        check_time=datetime(2026, 6, 15, 9, 45, tzinfo=tz),
+    )
+    assert active is False
+    assert next_sw == "11:30"
+
+    # Overnight interval active at 23:15 and at 02:00, inactive at 10:00
+    overnight = [(time(22, 0), time(6, 0))]
+    assert parser._is_tariff_active(overnight, datetime(2026, 6, 15, 23, 15, tzinfo=tz)) == (True, "06:00")
+    assert parser._is_tariff_active(overnight, datetime(2026, 6, 15, 2, 0, tzinfo=tz)) == (True, "06:00")
+    assert parser._is_tariff_active(overnight, datetime(2026, 6, 15, 10, 0, tzinfo=tz)) == (False, "22:00")
+
+
+def test_get_status_from_cache():
+    parser = HDOParser(primary_code="259", water_heater_code="246")
+    parser._schedule_cache = {
+        "259": [(time(12, 0), time(14, 0))],
+        "246": [(time(22, 0), time(6, 0))],
+    }
+    parser._schedule_source = "web"
+
+    tz = ZoneInfo("Europe/Bratislava")
+    status = parser.get_status_from_cache(datetime(2026, 6, 15, 12, 30, tzinfo=tz))
+    assert status["primary_tariff"] == "low"
+    assert status["next_switch"] == "14:00"
+    assert status["hdo_primary_active"] is True
+    assert status["water_heater_on"] is False
+    assert status["schedule_source"] == "web"

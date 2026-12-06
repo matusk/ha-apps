@@ -1,7 +1,16 @@
 configuration:
   cookie_string:
     name: "Raw Cookie String"
-    description: "Paste the 'Cookie:' header from your browser (F12 -> Network -> diportal.sk request)."
+    description: "Optional fallback: paste the 'Cookie:' header from your browser (F12 -> Network -> diportal.sk request)."
+  twocaptcha_api_key:
+    name: "2Captcha API Key"
+    description: "Optional API key from 2captcha.com for automated reCAPTCHA login."
+  portal_username:
+    name: "Portal Username"
+    description: "Your login email/username for diportal.sk (used with 2Captcha auto-login)."
+  portal_password:
+    name: "Portal Password"
+    description: "Your password for diportal.sk (used with 2Captcha auto-login)."
   delivery_point_id:
     name: "Delivery Point ID (EIC)"
     description: "Optional (if auto-discovery fails): 24Z... EIC code."
@@ -10,28 +19,34 @@ configuration:
     description: "Optional (if auto-discovery fails): e.g. 51000..."
   hdo_primary:
     name: "Primary HDO Code"
-    description: "Your primary HDO code from ZSDIS contract"
+    description: "Your primary HDO code from your ZSDIS contract (e.g. 259)."
   hdo_water_heater:
     name: "Water Heater HDO Code"
-    description: "Your secondary/water heater HDO code"
+    description: "Optional secondary/water heater HDO code from your ZSDIS contract."
   tariff_high_rate:
     name: "High Tariff Rate (€/kWh)"
-    description: "High tariff rate in €/kWh"
+    description: "High tariff (VT) price in €/kWh."
   tariff_low_rate:
     name: "Low Tariff Rate (€/kWh)"
-    description: "Low tariff rate in €/kWh"
+    description: "Low tariff (NT) price in €/kWh."
   update_hour:
     name: "Update Hour"
-    description: "The hour of the day (0-23) to fetch yesterday's data"
+    description: "Optional hour of the day (0-23, Bratislava time) to fetch yesterday's data. Leave empty to pick a random hour between 04:00 and 12:00."
+  randomise_run_minute:
+    name: "Randomise Run Minute"
+    description: "When enabled, picks a random minute (1-59) within the target hour instead of running at :00."
   historical_import:
     name: "Import Historical Data"
-    description: "Backfill missing historical data on startup"
+    description: "Backfill missing historical data into Home Assistant Energy Dashboard statistics on startup."
   historical_start_date:
     name: "Historical Start Date"
-    description: "Start date for historical backfill (YYYY-MM-DD)"
-  log_level:
-    name: "Log Level"
-    description: "Verbosity of the addon logs"
+    description: "Start date for historical backfill (YYYY-MM-DD)."
   force_reimport:
     name: "Force Re-import"
-    description: "If checked, all historical data will be wiped and re-downloaded from the start date upon next start."
+    description: "If enabled, historical import state is reset and all data from the start date is re-downloaded on startup (auto-resets to false)."
+  keep_alive_ping:
+    name: "Keep-Alive Ping"
+    description: "Periodically ping diportal.sk while idle (only needed for manual cookies without 2Captcha)."
+  log_level:
+    name: "Log Level"
+    description: "Verbosity of the app logs."
