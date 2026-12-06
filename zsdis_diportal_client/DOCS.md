@@ -124,7 +124,6 @@ When your supplier changes electricity rates, update `tariff_high_rate` and `tar
 
 ## Troubleshooting
 
-- **Missing Energy Dashboard statistics after upgrading from 0.0.x:** Version `0.1.0` migrated from `sensor.zsdis_yesterday_*` recorder statistics to clean external statistics (`zsdis_diportal:consumption_*`). Update your Energy Dashboard Grid Consumption sources to select `zsdis_diportal:consumption_vt` and `zsdis_diportal:consumption_nt` (or `zsdis_diportal:consumption_total`), and optionally run with `force_reimport: true` once to backfill clean history.
 - **Automatic recovery & offline resilience:** If startup authentication fails (e.g. network not ready after a power outage), the app retries automatically with exponential backoff (`1m → 5m → 15m → 60m`). Days with fewer than 92 intervals are automatically re-checked on the next run (within 7 days), and HDO schedules fall back to `/data/hdo_cache.json` if `www.zsdis.sk` is temporarily unavailable.
 - **Multiple delivery points:** If your ZSDIS account manages more than one meter and `delivery_point_id` is empty, startup logs list all discovered `deliveryPointId` values so you can copy the right one into Configuration.
 - **Roadmap:** Planned features and future ideas are tracked in [ROADMAP.md](./ROADMAP.md).
