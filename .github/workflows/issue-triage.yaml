@@ -1,0 +1,97 @@
+name: Issue Triage
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check opened issue for leaked secrets and missing diagnostics
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const title = issue.title || "";
+            const body = issue.body || "";
+            const labels = (issue.labels || []).map((l) => l.name.toLowerCase());
+
+            // 1. Check for accidental credential / cookie leaks
+            const secretChecks = [
+              { name: "ZSDIS session cookies (MYSAPSSO2 / JSESSIONID / BIGipServer)", re: /\b(MYSAPSSO2|JSESSIONID|BIGipServer[^=\s]*)\s*=/i },
+              { name: "2Captcha API key", re: /(?:twocaptcha_api_key|2captcha)[^\n]{0,30}[0-9a-f]{32}/i },
+              { name: "portal_password value", re: /portal_password\s*[:=]\s*["']?(?!\s*$|""|''|<|\*{3}|redacted)\S+/i }
+            ];
+
+            const foundSecrets = secretChecks
+              .filter((c) => c.re.test(body))
+              .map((c) => c.name);
+
+            const comments = [];
+
+            if (foundSecrets.length > 0) {
+              comments.push(
+                "### Security Warning — Possible Sensitive Data Detected\n\n" +
+                "It looks like this issue may contain: **" + foundSecrets.join(", ") + "**.\n\n" +
+                "Please **edit your issue immediately** to remove any cookies, passwords, or API keys, " +
+                "and consider rotating your ZSDIS password / 2Captcha API key since GitHub issue edits retain history."
+              );
+            }
+
+            // 2. Check for missing diagnostics on non-feature issues
+            const isFeature =
+              labels.includes("enhancement") ||
+              /^\[Feature\]/i.test(title);
+
+            if (!isFeature) {
+              const hasVersion = /\b\d+\.\d+\.\d+\b/.test(body) || /\b202\d\.\d+\.\d+\b/.test(body);
+              const hasLogs = /(INFO|WARNING|ERROR|DEBUG|Traceback|HTTP \d{3})/i.test(body);
+
+              const missing = [];
+              if (!hasVersion) missing.push("Home Assistant Core version and add-on version (e.g. `2026.12.0` / `0.1.0`)");
+              if (!hasLogs) missing.push("Sanitized add-on logs (set `log_level: debug` if needed, with cookies/passwords removed)");
+
+              if (missing.length > 0) {
+                try {
+                  await github.rest.issues.getLabel({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    name: "needs-more-info"
+                  });
+                } catch {
+                  await github.rest.issues.createLabel({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    name: "needs-more-info",
+                    color: "d876e3",
+                    description: "Further diagnostic information is needed"
+                  });
+                }
+
+                await github.rest.issues.addLabels({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  labels: ["needs-more-info"]
+                });
+
+                comments.push(
+                  "Thanks for opening an issue! To help diagnose this faster, please share:\n\n" +
+                  missing.map((m) => `- ${m}`).join("\n") +
+                  "\n\nYou can also check the troubleshooting guide in [DOCS.md](https://github.com/matusk/ha-apps/blob/main/zsdis_diportal_client/DOCS.md)."
+                );
+              }
+            }
+
+            if (comments.length > 0) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                body: comments.join("\n\n---\n\n")
+              });
+            }
