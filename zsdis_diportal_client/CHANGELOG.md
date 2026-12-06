@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2] - 2026-12-06
+
+### Fixed
+- Replaced deprecated `bashio::addon.version` with `bashio::app.version` in `run.sh`.
+
+---
+
 ## [0.1.1] - 2026-12-06
 
 ### Added
