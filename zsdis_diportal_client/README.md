@@ -1,5 +1,54 @@
 # ZSDIS Diportal Client (Home Assistant App)
 
+[Slovenčina](#slovenčina) | [English](#english)
+
+---
+
+## Slovenčina
+
+Tento Home Assistant doplnok (app) automaticky sťahuje dennú spotrebu elektriny a HDO rozvrh z portálu [ZSDIS diportal.sk](https://www.diportal.sk) a integruje ich do Home Assistant Energy Dashboardu.
+
+### Čo doplnok poskytuje
+- **Hodinové štatistiky pre Energy Dashboard** (`zsdis_diportal:consumption_total`, `zsdis_diportal:consumption_vt`, `zsdis_diportal:consumption_nt`) vrátane historického backfillu.
+- **Rozdelenie VT / NT** — 15-minútové dáta rozdelené podľa živého HDO rozvrhu zo stránky `www.zsdis.sk`.
+- **Mesačná spotreba a včerajší prehľad** — senzory `sensor.zsdis_yesterday_*` a `sensor.zsdis_monthly_consumption`.
+- **HDO pomocníci a aktuálna tarifa** — `sensor.zsdis_current_tariff`, `schedule.zsdis_nt_schedule` a `schedule.zsdis_water_heater_schedule`.
+
+### Inštalácia
+
+[![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fmatusk%2Fha-apps)
+
+Alebo manuálne v Home Assistente: **Nastavenia → Doplnky → Obchod s doplnkami → (⋮) Repozitáre** → pridaj `https://github.com/matusk/ha-apps` a nainštaluj **ZSDIS Diportal Client**.
+
+### Prihlásenie a základné nastavenie
+
+Portál `diportal.sk` je chránený neviditeľnou Google reCAPTCHA. Doplnok podporuje dva spôsoby prihlásenia:
+
+- **Možnosť A — Automaticky cez 2Captcha (odporúčané):**
+  1. V záložke **Konfigurácia** vyplň `twocaptcha_api_key` ([2Captcha.com](https://2captcha.com/)), `portal_username` a `portal_password`.
+  2. Pole `cookie_string` nechaj prázdne (alebo ako počiatočnú zálohu).
+  3. Ulož a spusti doplnok.
+- **Možnosť B — Manuálne cookies z prehliadača (záloha):**
+  1. Prihlás sa v Chrome na `https://www.diportal.sk`, otvor `F12` → **Network**, obnov stránku (`F5`).
+  2. Klikni na ľubovoľnú požiadavku na `www.diportal.sk`, skopíruj hodnotu hlavičky **`Cookie:`** a vlož ju do `cookie_string`.
+
+Nezabudni nastaviť svoj **`hdo_primary`** kód zo zmluvy (prípadne aj `hdo_water_heater` pre bojler) a ceny taríf `tariff_high_rate` / `tariff_low_rate`. ID odberného miesta (`delivery_point_id`) a partnera (`business_partner_id`) doplnok zistí automaticky.
+
+### Nastavenie Energy Dashboardu
+
+1. Prejdi do **Nastavenia → Ovládacie panely → Energia**.
+2. V sekcii **Elektrická sieť** klikni na **Pridať spotrebu**:
+   - **Jednotarifne:** vyber `zsdis_diportal:consumption_total`.
+   - **Dvojtarifne (VT/NT):** pridaj `zsdis_diportal:consumption_vt` (s cenou vysokej tarify) a potom `zsdis_diportal:consumption_nt` (s cenou nízkej tarify).
+
+*Poznámka: ZSDIS zverejňuje 15-minútové dáta vždy nasledujúce ráno, takže „Dnes“ ostáva prázdne a „Včera“ aj história sa doplnia automaticky.*
+
+Podrobný zoznam všetkých konfiguračných volieb nájdeš v anglickej sekcii nižšie alebo v [DOCS.md](./DOCS.md).
+
+---
+
+## English
+
 This Home Assistant App automatically fetches your daily energy consumption and HDO tariff schedule from [ZSDIS diportal.sk](https://www.diportal.sk) and pushes them into your Home Assistant Energy Dashboard.
 
 It tracks:
@@ -8,7 +57,7 @@ It tracks:
 - **Monthly aggregated consumption** (for recent billing periods)
 - **HDO Tariff Status & Schedule Helpers** — `sensor.zsdis_current_tariff`, `schedule.zsdis_nt_schedule`, and `schedule.zsdis_water_heater_schedule`
 
-## Installation
+### Installation
 
 1. In your Home Assistant UI, navigate to **Settings → Add-ons → Add-on Store**.
 2. Click the three dots (top right) and select **Repositories**.
@@ -16,13 +65,13 @@ It tracks:
 4. Refresh the page and search for **ZSDIS Diportal Client**.
 5. Click **Install**.
 
-## Authentication & Configuration
+### Authentication & Configuration
 
 The ZSDIS portal (`diportal.sk`) is protected by Google invisible reCAPTCHA. **This app supports two modes of authentication**: Automated via 2Captcha v2 API (Recommended), or Manual via Session Cookies.
 
 You can configure *either* or *both*. If both are configured, the app prioritizes existing valid cookies and automatically falls back to 2Captcha when the session expires.
 
-### Option A: Fully Automated via 2Captcha (Recommended)
+#### Option A: Fully Automated via 2Captcha (Recommended)
 
 1. Go to the App **Configuration** tab.
 2. Fill in `twocaptcha_api_key` ([2Captcha.com](https://2captcha.com/)).
@@ -30,14 +79,14 @@ You can configure *either* or *both*. If both are configured, the app prioritize
 4. Leave `cookie_string` blank (unless you also want a manual fallback).
 5. **Save** and **Start** the app.
 
-### Option B: Manual Cookie Extraction (Fallback)
+#### Option B: Manual Cookie Extraction (Fallback)
 
 1. Open Google Chrome, go to [https://www.diportal.sk](https://www.diportal.sk), and **Log In**.
 2. Press `F12` to open Developer Tools → **Network** tab, then refresh (`F5`).
 3. Click any request to `www.diportal.sk`, copy the **`Cookie:`** value under **Request Headers**.
 4. Paste it into `cookie_string` in the App Configuration, **Save**, and **Restart**.
 
-### App Configuration Reference
+#### App Configuration Reference
 
 | Option | Default | Description |
 |--------|---------|-------------|
@@ -59,7 +108,7 @@ You can configure *either* or *both*. If both are configured, the app prioritize
 | `keep_alive_ping` | `false` | Ping the portal every 20–40 min during idle (only needed for manual cookies without 2Captcha) |
 | `log_level` | `info` | Log verbosity |
 
-## Home Assistant Energy Dashboard Setup
+### Home Assistant Energy Dashboard Setup
 
 1. Go to **Settings → Dashboards → Energy**.
 2. Under **Electricity grid**, click **Add Consumption**.
@@ -72,6 +121,6 @@ You can configure *either* or *both*. If both are configured, the app prioritize
 
 *Note: Because ZSDIS only publishes data the following morning, your Energy Dashboard for "Today" will usually be empty, while "Yesterday" and historical days will be populated automatically.*
 
-## Privacy & Security
+### Privacy & Security
 
 This app connects directly from your Home Assistant instance to ZSDIS servers (and optionally `api.2captcha.com` for automated logins) using verified HTTPS connections. Secrets are masked in the Home Assistant UI and never logged.
