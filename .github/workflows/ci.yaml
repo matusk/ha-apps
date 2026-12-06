@@ -43,7 +43,14 @@ jobs:
               tr_keys = set(tr["configuration"].keys())
               missing = schema_keys - tr_keys
               assert not missing, f"Missing {lang}.yaml translations: {missing}"
-          print("All metadata and translations validated OK.")
+          for required_file in (
+              Path("SECURITY.md"),
+              Path("zsdis_diportal_client/DOCS.md"),
+              Path("zsdis_diportal_client/icon.png"),
+              Path("zsdis_diportal_client/logo.png"),
+          ):
+              assert required_file.exists(), f"Missing required file: {required_file}"
+          print("All metadata, assets, and translations validated OK.")
           EOF
 
       - name: Run unit tests

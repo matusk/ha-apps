@@ -1,0 +1,44 @@
+name: Bug Report
+description: Report a problem with ZSDIS Diportal Client
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue!
+        **IMPORTANT:** Never paste your `cookie_string`, `portal_password`, `twocaptcha_api_key`, or `session.json` contents.
+  - type: input
+    id: ha_version
+    attributes:
+      label: Home Assistant Core version
+      placeholder: e.g. 2026.12.0
+    validations:
+      required: true
+  - type: input
+    id: addon_version
+    attributes:
+      label: Add-on version
+      placeholder: e.g. 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: hdo_codes
+    attributes:
+      label: HDO codes (optional)
+      placeholder: e.g. 259 / 246
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized add-on logs
+      description: Paste relevant log lines (remove any personal identifiers, cookies, or keys).
+      render: text
+    validations:
+      required: true
