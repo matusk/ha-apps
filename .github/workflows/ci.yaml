@@ -84,7 +84,7 @@ jobs:
         uses: docker/setup-buildx-action@v4
 
       - name: Build add-on Docker image (amd64 check)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./zsdis_diportal_client
           platforms: linux/amd64
