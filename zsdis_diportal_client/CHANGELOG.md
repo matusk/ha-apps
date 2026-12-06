@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.1] - 2026-12-06
+
+### Added
+- **Pre-built multi-arch GHCR images** (`linux/amd64`, `linux/arm64`) at `ghcr.io/matusk/zsdis-diportal-client` for fast installation and updates.
+- **Add-on icon & logo** (`icon.png`, `logo.png`) for the Home Assistant Add-on Store.
+- **Bilingual README** — added a Slovak quick-start section at the top of both the repository and add-on READMEs.
+- **LF line-ending enforcement** via `.gitattributes` for shell scripts, Python sources, and `Dockerfile`.
+
+### Changed
+- Updated `aiohttp` minimum version constraint to `>=3.14.5,<4.0.0`.
+
+---
+
 ## [0.1.0] - 2026-12-06
 
 ### Security
