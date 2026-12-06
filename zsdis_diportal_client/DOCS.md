@@ -60,11 +60,13 @@ This app publishes **external statistics** directly into the Home Assistant Reco
 1. Go to **Settings → Dashboards → Energy**.
 2. Under **Electricity grid**, click **Add Consumption**.
 3. Choose one of the following:
-   - **Total consumption:** select `ZSDIS Consumption Total` (`zsdis_diportal:consumption_total`).
+   - **Total consumption:** select `ZSDIS Consumption Total` (`zsdis_diportal:consumption_total`) and pair it with **Use an entity tracking the total costs** → `ZSDIS Cost Total` (`zsdis_diportal:cost_total`).
    - **Split VT / NT tariffs (recommended):**
-     1. Add `ZSDIS Consumption VT (High Tariff)` (`zsdis_diportal:consumption_vt`) and set your High tariff price.
-     2. Add `ZSDIS Consumption NT (Low Tariff)` (`zsdis_diportal:consumption_nt`) and set your Low tariff price.
+     1. Add `ZSDIS Consumption VT (High Tariff)` (`zsdis_diportal:consumption_vt`) and select **Use an entity tracking the total costs** → `ZSDIS Cost VT (High Tariff)` (`zsdis_diportal:cost_vt`).
+     2. Add `ZSDIS Consumption NT (Low Tariff)` (`zsdis_diportal:consumption_nt`) and select **Use an entity tracking the total costs** → `ZSDIS Cost NT (Low Tariff)` (`zsdis_diportal:cost_nt`).
 4. Click **Save**.
+
+*Note: Home Assistant requires a `stat_cost` statistic (rather than a static fixed price) for external statistics so historical and next-day consumption costs map accurately to each hour.*
 
 *Note: ZSDIS publishes each day's 15-minute data the following morning, so "Today" remains empty until tomorrow morning while "Yesterday" and historical days are populated automatically.*
 
@@ -75,6 +77,9 @@ This app publishes **external statistics** directly into the Home Assistant Reco
 | `zsdis_diportal:consumption_total` | Hourly total consumption statistic (Energy Dashboard) |
 | `zsdis_diportal:consumption_vt` | Hourly High Tariff consumption statistic (Energy Dashboard) |
 | `zsdis_diportal:consumption_nt` | Hourly Low Tariff consumption statistic (Energy Dashboard) |
+| `zsdis_diportal:cost_total` | Hourly total cost statistic in EUR (`stat_cost` for Energy Dashboard) |
+| `zsdis_diportal:cost_vt` | Hourly High Tariff cost statistic in EUR (`stat_cost` for Energy Dashboard) |
+| `zsdis_diportal:cost_nt` | Hourly Low Tariff cost statistic in EUR (`stat_cost` for Energy Dashboard) |
 | `sensor.zsdis_yesterday_total` | Yesterday's total kWh snapshot |
 | `sensor.zsdis_yesterday_vt` | Yesterday's VT kWh snapshot |
 | `sensor.zsdis_yesterday_nt` | Yesterday's NT kWh snapshot |

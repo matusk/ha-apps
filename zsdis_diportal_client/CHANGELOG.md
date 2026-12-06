@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.0] - 2026-12-06
+
+### Added
+- **Energy Dashboard cost tracking (`stat_cost`):** Publishes hourly external cost statistics in EUR (`zsdis_diportal:cost_total`, `zsdis_diportal:cost_vt`, `zsdis_diportal:cost_nt`) using configured `tariff_high_rate` and `tariff_low_rate`, enabling full historical and daily cost graphs in the Home Assistant Energy Dashboard.
+
+### Security
+- Restricted GitHub Actions `ci.yaml` workflow `GITHUB_TOKEN` permissions to `contents: read` (resolving CodeQL workflow permissions warnings).
+
+---
+
 ## [0.1.2] - 2026-12-06
 
 ### Fixed
