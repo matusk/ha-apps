@@ -4,7 +4,7 @@ configuration:
     description: "Voliteľná záloha: vložte hlavičku 'Cookie:' z prehliadača (F12 -> Network -> požiadavka na diportal.sk)."
   twocaptcha_api_key:
     name: "2Captcha API kľúč"
-    description: "Voliteľný API kľúč z 2captcha.com pre automatické prihlásenie cez reCAPTCHA."
+    description: "Voliteľný API kľúč z 2captcha.com pre automatické prihlásenie cez reCAPTCHA a sledovanie zostatku (sensor.zsdis_twocaptcha_balance)."
   portal_username:
     name: "Prihlasovacie meno na portál"
     description: "Váš prihlasovací e-mail/meno pre diportal.sk (používa sa pri automatickom prihlásení)."
@@ -13,7 +13,7 @@ configuration:
     description: "Vaše heslo pre diportal.sk (používa sa pri automatickom prihlásení)."
   delivery_point_id:
     name: "ID odberného miesta (EIC)"
-    description: "Voliteľné (ak zlyhá auto-discovery): 24Z... EIC kód."
+    description: "Voliteľné (24Z... EIC kód) na výber konkrétneho odberného miesta pri viacerých miestach na účte (nájdené ID sa vypíšu do logu pri štarte)."
   business_partner_id:
     name: "ID obchodného partnera"
     description: "Voliteľné (ak zlyhá auto-discovery): napr. 51000..."

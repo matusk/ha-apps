@@ -24,7 +24,9 @@ Tento repozitár obsahuje vlastné Home Assistant aplikácie (add-ony) vytvoren�
 ### Dostupné aplikácie
 
 #### [ZSDIS Diportal Client](./zsdis_diportal_client/)
-Automaticky sťahuje dennú 15-minútovú spotrebu elektriny zo ZSDIS `diportal.sk` a zapisuje hodinové externé štatistiky (`zsdis_diportal:consumption_*`) do Home Assistant Energy Dashboardu. Podporuje automatické rozdelenie VT/NT taríf podľa aktuálneho HDO rozvrhu zo `zsdis.sk`, synchronizáciu `schedule.*` pomocníkov, automatické prihlásenie cez 2Captcha aj historický import dát.
+Automaticky sťahuje dennú 15-minútovú spotrebu elektriny zo ZSDIS `diportal.sk` a zapisuje hodinové externé štatistiky spotreby (`zsdis_diportal:consumption_*`) aj nákladov (`zsdis_diportal:cost_*`) do Home Assistant Energy Dashboardu. Podporuje automatické rozdelenie VT/NT taríf podľa HDO rozvrhu zo `zsdis.sk` s diskovou cache (`/data/hdo_cache.json`), synchronizáciu `schedule.*` pomocníkov, automatické prihlásenie cez 2Captcha (vrátane senzora zostatku), HA notifikácie, okamžitý ručný sync cez udalosť `zsdis_diportal_sync` aj historický import dát.
+
+- Dokumentácia: [DOCS.md](./zsdis_diportal_client/DOCS.md) · Zmeny: [CHANGELOG.md](./zsdis_diportal_client/CHANGELOG.md) · Plán: [ROADMAP.md](./zsdis_diportal_client/ROADMAP.md)
 
 ---
 
@@ -48,4 +50,6 @@ This repository contains custom Home Assistant Apps (formerly known as Add-ons) 
 ### Available Apps
 
 #### [ZSDIS Diportal Client](./zsdis_diportal_client/)
-Fetches daily 15-minute energy consumption from ZSDIS `diportal.sk` and integrates hourly external statistics (`zsdis_diportal:consumption_*`) with the Home Assistant Energy Dashboard. Supports automatic VT/NT tariff splitting via live ZSDIS HDO schedules, `schedule.*` helper synchronization, automated 2Captcha login, and historical data backfilling.
+Fetches daily 15-minute energy consumption from ZSDIS `diportal.sk` and integrates hourly external consumption (`zsdis_diportal:consumption_*`) and cost (`zsdis_diportal:cost_*`) statistics with the Home Assistant Energy Dashboard. Supports automatic VT/NT tariff splitting via live ZSDIS HDO schedules with disk cache fallback (`/data/hdo_cache.json`), `schedule.*` helper synchronization, automated 2Captcha login with balance monitoring, HA persistent notifications, on-demand sync via the `zsdis_diportal_sync` event, and historical data backfilling.
+
+- Documentation: [DOCS.md](./zsdis_diportal_client/DOCS.md) · Changelog: [CHANGELOG.md](./zsdis_diportal_client/CHANGELOG.md) · Roadmap: [ROADMAP.md](./zsdis_diportal_client/ROADMAP.md)
