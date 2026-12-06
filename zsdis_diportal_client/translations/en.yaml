@@ -4,7 +4,7 @@ configuration:
     description: "Optional fallback: paste the 'Cookie:' header from your browser (F12 -> Network -> diportal.sk request)."
   twocaptcha_api_key:
     name: "2Captcha API Key"
-    description: "Optional API key from 2captcha.com for automated reCAPTCHA login."
+    description: "Optional API key from 2captcha.com for automated reCAPTCHA login and balance monitoring (sensor.zsdis_twocaptcha_balance)."
   portal_username:
     name: "Portal Username"
     description: "Your login email/username for diportal.sk (used with 2Captcha auto-login)."
@@ -13,7 +13,7 @@ configuration:
     description: "Your password for diportal.sk (used with 2Captcha auto-login)."
   delivery_point_id:
     name: "Delivery Point ID (EIC)"
-    description: "Optional (if auto-discovery fails): 24Z... EIC code."
+    description: "Optional (24Z... EIC code) to pick a specific meter on multi-meter accounts (discovered IDs are logged on startup)."
   business_partner_id:
     name: "Business Partner ID"
     description: "Optional (if auto-discovery fails): e.g. 51000..."

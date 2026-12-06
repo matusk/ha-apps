@@ -9,10 +9,12 @@
 Tento Home Assistant doplnok (app) automaticky sťahuje dennú spotrebu elektriny a HDO rozvrh z portálu [ZSDIS diportal.sk](https://www.diportal.sk) a integruje ich do Home Assistant Energy Dashboardu.
 
 ### Čo doplnok poskytuje
-- **Hodinové štatistiky pre Energy Dashboard** (`zsdis_diportal:consumption_total`, `zsdis_diportal:consumption_vt`, `zsdis_diportal:consumption_nt`) vrátane historického backfillu.
-- **Rozdelenie VT / NT** — 15-minútové dáta rozdelené podľa živého HDO rozvrhu zo stránky `www.zsdis.sk`.
-- **Mesačná spotreba a včerajší prehľad** — senzory `sensor.zsdis_yesterday_*` a `sensor.zsdis_monthly_consumption`.
+- **Hodinové štatistiky pre Energy Dashboard** — spotreba (`zsdis_diportal:consumption_total`, `zsdis_diportal:consumption_vt`, `zsdis_diportal:consumption_nt`) aj náklady v EUR (`zsdis_diportal:cost_total`, `zsdis_diportal:cost_vt`, `zsdis_diportal:cost_nt`) vrátane historického backfillu.
+- **Rozdelenie VT / NT s lokálnou cache** — 15-minútové dáta rozdelené podľa živého HDO rozvrhu zo stránky `www.zsdis.sk`, s automatickou zálohou v `/data/hdo_cache.json` pri výpadku webu.
+- **Senzory spotreby a 2Captcha kreditu** — `sensor.zsdis_yesterday_*`, `sensor.zsdis_monthly_consumption` a `sensor.zsdis_twocaptcha_balance` (USD zostatok s upozornením pod `$0.50`).
 - **HDO pomocníci a aktuálna tarifa** — `sensor.zsdis_current_tariff`, `schedule.zsdis_nt_schedule` a `schedule.zsdis_water_heater_schedule`.
+- **Automatické zotavenie a upozornenia v HA** — štartovací retry s exponenciálnym odstupom (`1m → 5m → 15m → 60m`), automatické overovanie neúplných dní (`< 92` intervalov až 7 dní dozadu) a persistentné notifikácie v HA (`zsdis_diportal_auth`, `zsdis_diportal_fetch`, `zsdis_diportal_twocaptcha_balance`).
+- **Okamžitý ručný sync** — možnosť spustiť synchronizáciu kedykoľvek cez HA udalosť `zsdis_diportal_sync` bez reštartu doplnku.
 
 ### Inštalácia
 
@@ -32,7 +34,21 @@ Portál `diportal.sk` je chránený neviditeľnou Google reCAPTCHA. Doplnok podp
   1. Prihlás sa v Chrome na `https://www.diportal.sk`, otvor `F12` → **Network**, obnov stránku (`F5`).
   2. Klikni na ľubovoľnú požiadavku na `www.diportal.sk`, skopíruj hodnotu hlavičky **`Cookie:`** a vlož ju do `cookie_string`.
 
-Nezabudni nastaviť svoj **`hdo_primary`** kód zo zmluvy (prípadne aj `hdo_water_heater` pre bojler) a ceny taríf `tariff_high_rate` / `tariff_low_rate`. ID odberného miesta (`delivery_point_id`) a partnera (`business_partner_id`) doplnok zistí automaticky.
+Nezabudni nastaviť svoj **`hdo_primary`** kód zo zmluvy (prípadne aj `hdo_water_heater` pre bojler) a ceny taríf `tariff_high_rate` / `tariff_low_rate`. ID odberného miesta (`delivery_point_id`) a partnera (`business_partner_id`) doplnok zistí automaticky — ak máš pod jedným ZSDIS účtom viac odberných miest, pri štarte vypíše do logu všetky nájdené `deliveryPointId`, aby si si mohol zvoliť konkrétne.
+
+### Ručný sync a zmena cien
+
+- **Okamžitý ručný sync:** Namiesto čakania na plánovanú hodinu alebo reštartu doplnku stačí v **Nástroje pre vývojárov → Udalosti** (alebo z tlačidla/automatizácie) odpáliť udalosť `zsdis_diportal_sync`:
+
+```yaml
+script:
+  zsdis_sync_now:
+    alias: "Sync ZSDIS Now"
+    sequence:
+      - event: zsdis_diportal_sync
+```
+
+- **Zmena cien taríf:** Pri zmene cenníka dodávateľa uprav `tariff_high_rate` / `tariff_low_rate` v konfigurácii **bez** zapínania `force_reimport` — doterajšia história si zachová pôvodné náklady a nové dni sa už spočítajú podľa novej sadzby.
 
 ### Nastavenie Energy Dashboardu
 
@@ -43,7 +59,7 @@ Nezabudni nastaviť svoj **`hdo_primary`** kód zo zmluvy (prípadne aj `hdo_wat
 
 *Poznámka: ZSDIS zverejňuje 15-minútové dáta vždy nasledujúce ráno, takže „Dnes“ ostáva prázdne a „Včera“ aj história sa doplnia automaticky.*
 
-Podrobný zoznam všetkých konfiguračných volieb nájdeš v anglickej sekcii nižšie alebo v [DOCS.md](./DOCS.md).
+Podrobný zoznam všetkých konfiguračných volieb a technické detaily nájdeš v anglickej sekcii nižšie, v [DOCS.md](./DOCS.md), histórii zmien [CHANGELOG.md](./CHANGELOG.md) a pláne rozvoja [ROADMAP.md](./ROADMAP.md).
 
 ---
 
@@ -51,11 +67,13 @@ Podrobný zoznam všetkých konfiguračných volieb nájdeš v anglickej sekcii 
 
 This Home Assistant App automatically fetches your daily energy consumption and HDO tariff schedule from [ZSDIS diportal.sk](https://www.diportal.sk) and pushes them into your Home Assistant Energy Dashboard.
 
-It tracks:
-- **Hourly Energy Dashboard statistics** (`zsdis_diportal:consumption_total`, `zsdis_diportal:consumption_vt`, `zsdis_diportal:consumption_nt`) backfilled directly into HA Recorder
-- **VT/NT split** — high and low tariff consumption derived from your HDO schedule
-- **Monthly aggregated consumption** (for recent billing periods)
+It tracks and provides:
+- **Hourly Energy Dashboard statistics** — consumption (`zsdis_diportal:consumption_total`, `zsdis_diportal:consumption_vt`, `zsdis_diportal:consumption_nt`) and EUR cost (`zsdis_diportal:cost_total`, `zsdis_diportal:cost_vt`, `zsdis_diportal:cost_nt`) backfilled directly into HA Recorder
+- **VT/NT split with disk cache fallback** — high and low tariff consumption derived from your live ZSDIS HDO schedule, persisted to `/data/hdo_cache.json` if `www.zsdis.sk` is unreachable
+- **Daily, monthly & 2Captcha balance sensors** — `sensor.zsdis_yesterday_*`, `sensor.zsdis_monthly_consumption`, and `sensor.zsdis_twocaptcha_balance` (USD, with low-balance warning below `$0.50`)
 - **HDO Tariff Status & Schedule Helpers** — `sensor.zsdis_current_tariff`, `schedule.zsdis_nt_schedule`, and `schedule.zsdis_water_heater_schedule`
+- **Outage resilience & alerts** — startup authentication backoff (`1m → 5m → 15m → 60m`), automatic re-checks for incomplete days (`< 92` intervals within 7 days), and Home Assistant persistent notifications (`zsdis_diportal_auth`, `zsdis_diportal_fetch`, `zsdis_diportal_twocaptcha_balance`)
+- **On-demand manual sync** — fire the `zsdis_diportal_sync` Home Assistant event anytime to trigger an immediate sync without restarting the app
 
 ### Installation
 
@@ -94,7 +112,7 @@ You can configure *either* or *both*. If both are configured, the app prioritize
 | `portal_username` | *(blank)* | Your login email/username for `diportal.sk` |
 | `portal_password` | *(blank)* | Your password for `diportal.sk` |
 | `cookie_string` | *(blank)* | Optional raw `Cookie:` header string from `diportal.sk` |
-| `delivery_point_id` | *(blank)* | Optional EIC (`24Z...`) if auto-discovery fails |
+| `delivery_point_id` | *(blank)* | Optional EIC / ID (`24Z...`) to select a specific meter (multi-meter accounts log all discovered IDs on startup) |
 | `business_partner_id` | *(blank)* | Optional partner ID (`51000...`) if auto-discovery fails |
 | `hdo_primary` | *(blank)* | Your main tariff HDO code from your ZSDIS contract (e.g. `259`) |
 | `hdo_water_heater` | *(blank)* | Optional boiler/water heater HDO code |
@@ -120,6 +138,22 @@ You can configure *either* or *both*. If both are configured, the app prioritize
 4. Click **Save**.
 
 *Note: Because ZSDIS only publishes data the following morning, your Energy Dashboard for "Today" will usually be empty, while "Yesterday" and historical days will be populated automatically.*
+
+### Manual Sync & Tariff Rate Updates
+
+- **On-demand sync:** Fire `zsdis_diportal_sync` from **Developer Tools → Events** or via a script bound to a dashboard button:
+
+```yaml
+script:
+  zsdis_sync_now:
+    alias: "Sync ZSDIS Now"
+    sequence:
+      - event: zsdis_diportal_sync
+```
+
+- **Updating tariff prices:** When your electricity supplier changes rates, simply update `tariff_high_rate` / `tariff_low_rate` in Configuration **without** enabling `force_reimport` — past history keeps the old rates while new days use the updated prices.
+
+See also: [DOCS.md](./DOCS.md) | [CHANGELOG.md](./CHANGELOG.md) | [ROADMAP.md](./ROADMAP.md)
 
 ### Privacy & Security
 
