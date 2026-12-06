@@ -5,7 +5,7 @@
 LOG_LEVEL=$(bashio::config 'log_level' || echo 'info')
 bashio::log.level "${LOG_LEVEL}"
 
-bashio::log.info "Starting ZSDIS Diportal Client v$(bashio::addon.version)..."
+bashio::log.info "Starting ZSDIS Diportal Client v$(bashio::app.version)..."
 
 # Export environment variables for Python
 export LOG_LEVEL="${LOG_LEVEL}"
