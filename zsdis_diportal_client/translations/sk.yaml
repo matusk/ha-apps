@@ -1,7 +1,16 @@
 configuration:
   cookie_string:
-    name: "Cookie Reťazec (Raw)"
-    description: "Vlož 'Cookie:' hlavičku z prehliadača (F12 -> Network -> požiadavka na diportal.sk)."
+    name: "Cookie reťazec (Raw)"
+    description: "Voliteľná záloha: vložte hlavičku 'Cookie:' z prehliadača (F12 -> Network -> požiadavka na diportal.sk)."
+  twocaptcha_api_key:
+    name: "2Captcha API kľúč"
+    description: "Voliteľný API kľúč z 2captcha.com pre automatické prihlásenie cez reCAPTCHA."
+  portal_username:
+    name: "Prihlasovacie meno na portál"
+    description: "Váš prihlasovací e-mail/meno pre diportal.sk (používa sa pri automatickom prihlásení)."
+  portal_password:
+    name: "Heslo na portál"
+    description: "Vaše heslo pre diportal.sk (používa sa pri automatickom prihlásení)."
   delivery_point_id:
     name: "ID odberného miesta (EIC)"
     description: "Voliteľné (ak zlyhá auto-discovery): 24Z... EIC kód."
@@ -9,29 +18,35 @@ configuration:
     name: "ID obchodného partnera"
     description: "Voliteľné (ak zlyhá auto-discovery): napr. 51000..."
   hdo_primary:
-    name: "Primárny HDO Kód"
-    description: "Váš primárny HDO kód zo zmluvy"
+    name: "Primárny HDO kód"
+    description: "Váš primárny HDO kód zo zmluvy so ZSDIS (napr. 259)."
   hdo_water_heater:
-    name: "Sekundárny HDO Kód (Bojler)"
-    description: "Váš sekundárny HDO kód pre bojler"
+    name: "Sekundárny HDO kód (Bojler)"
+    description: "Voliteľný sekundárny HDO kód pre bojler."
   tariff_high_rate:
-    name: "Vysoká Tarifa (€/kWh)"
-    description: "Cena vysokej tarify v €/kWh"
+    name: "Vysoká tarifa (€/kWh)"
+    description: "Cena vysokej tarify (VT) v €/kWh."
   tariff_low_rate:
-    name: "Nízka Tarifa (€/kWh)"
-    description: "Cena nízkej tarify v €/kWh"
+    name: "Nízka tarifa (€/kWh)"
+    description: "Cena nízkej tarify (NT) v €/kWh."
   update_hour:
-    name: "Čas aktualizácie"
-    description: "Hodina (0-23), kedy sa stiahnu dáta za predošlý deň"
+    name: "Hodina aktualizácie"
+    description: "Voliteľná hodina dňa (0-23, bratislavský čas), kedy sa stiahnu dáta za predošlý deň. Ponechajte prázdne pre náhodnú hodinu medzi 04:00 a 12:00."
+  randomise_run_minute:
+    name: "Náhodná minúta spustenia"
+    description: "Ak je zapnuté, stiahnutie sa spustí v náhodnej minúte (1-59) danej hodiny namiesto presne o :00."
   historical_import:
     name: "Importovať historické dáta"
-    description: "Stiahnuť chýbajúce historické dáta pri štarte"
+    description: "Stiahnuť chýbajúce historické dáta do štatistík Energy Dashboardu pri štarte."
   historical_start_date:
     name: "Dátum začiatku importu"
-    description: "Dátum od ktorého začať import (RRRR-MM-DD)"
-  log_level:
-    name: "Úroveň logovania"
-    description: "Detailnosť výpisov v logu"
+    description: "Dátum, od ktorého začať historický import (RRRR-MM-DD)."
   force_reimport:
     name: "Vynútiť re-import"
-    description: "Ak je zapnuté, všetky historické dáta sa znovu stiahnu od počiatočného dátumu."
+    description: "Ak je zapnuté, história importu sa vymaže a dáta sa stiahnu od začiatku (automaticky sa prepne späť na false)."
+  keep_alive_ping:
+    name: "Udržiavať reláciu (Keep-Alive)"
+    description: "Pravidelne pingovať diportal.sk počas čakania (potrebné len pri manuálnych cookies bez 2Captcha)."
+  log_level:
+    name: "Úroveň logovania"
+    description: "Podrobnosť výpisov v logu."

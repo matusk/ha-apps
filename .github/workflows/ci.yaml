@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r zsdis_diportal_client/requirements.txt pytest pytest-asyncio pyyaml tzdata
+
+      - name: Validate add-on metadata and translations
+        run: |
+          python - <<'EOF'
+          import json
+          import yaml
+          from pathlib import Path
+
+          repo = json.loads(Path("repository.json").read_text(encoding="utf-8"))
+          assert repo["name"] and repo["url"]
+
+          cfg = yaml.safe_load(Path("zsdis_diportal_client/config.yaml").read_text(encoding="utf-8"))
+          build = yaml.safe_load(Path("zsdis_diportal_client/build.yaml").read_text(encoding="utf-8"))
+          assert set(cfg["arch"]) == set(build["build_from"].keys())
+          assert "armv7" not in cfg["arch"]
+
+          schema_keys = set(cfg["schema"].keys())
+          for lang in ("en", "sk"):
+              tr = yaml.safe_load(Path(f"zsdis_diportal_client/translations/{lang}.yaml").read_text(encoding="utf-8"))
+              tr_keys = set(tr["configuration"].keys())
+              missing = schema_keys - tr_keys
+              assert not missing, f"Missing {lang}.yaml translations: {missing}"
+          print("All metadata and translations validated OK.")
+          EOF
+
+      - name: Run unit tests
+        run: pytest -v

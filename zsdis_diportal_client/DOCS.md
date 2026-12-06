@@ -1,0 +1,97 @@
+# ZSDIS Diportal Client
+
+Fetches daily 15-minute electricity consumption from [ZSDIS diportal.sk](https://www.diportal.sk), splits it into High Tariff (VT) and Low Tariff (NT) using your HDO switching schedule, and imports hourly statistics directly into the Home Assistant Energy Dashboard.
+
+## Features
+
+- **Home Assistant Energy Dashboard Integration** — imports hourly external statistics (`zsdis_diportal:consumption_total`, `zsdis_diportal:consumption_vt`, `zsdis_diportal:consumption_nt`) compatible with Home Assistant 2026.11+.
+- **VT / NT Tariff Split** — cross-references each 15-minute interval against the live HDO schedule published on `www.zsdis.sk`.
+- **Schedule Helpers** — automatically creates and updates `schedule.zsdis_nt_schedule` and `schedule.zsdis_water_heater_schedule` helpers (splitting overnight intervals at midnight).
+- **Automated or Manual Login** — supports automated login via [2Captcha](https://2captcha.com/) v2 API (`createTask`/`getTaskResult`) or manual session cookie fallback.
+- **Historical Backfill** — downloads missing historical data from `historical_start_date` up to yesterday.
+- **Restart Resilient** — automatically restores sensor states if Home Assistant Core restarts.
+
+## Authentication & Configuration
+
+### Option A: Automated Login via 2Captcha (Recommended)
+
+`diportal.sk` is protected by Google invisible reCAPTCHA. Configure your portal credentials together with a 2Captcha API key so the app automatically renews its session whenever it expires:
+
+1. Open the app **Configuration** tab.
+2. Fill in `twocaptcha_api_key`, `portal_username`, and `portal_password`.
+3. Leave `cookie_string` blank (or provide one as an initial fallback).
+4. **Save** and **Start** the app.
+
+### Option B: Manual Cookie Extraction (Fallback)
+
+1. Open Chrome, navigate to [https://www.diportal.sk](https://www.diportal.sk), and log in.
+2. Press `F12` → **Network** tab, refresh the page (`F5`).
+3. Click any request to `www.diportal.sk`, copy the full **`Cookie:`** request header value.
+4. Paste it into `cookie_string` in the app **Configuration** tab, **Save**, and **Restart**.
+
+> **Note:** Portal sessions expire periodically. If using manual cookies without 2Captcha, enable `keep_alive_ping: true` to reduce expirations.
+
+## Configuration Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `twocaptcha_api_key` | *(blank)* | 2Captcha API key (masked in UI) |
+| `portal_username` | *(blank)* | `diportal.sk` username / email |
+| `portal_password` | *(blank)* | `diportal.sk` password (masked in UI) |
+| `cookie_string` | *(blank)* | Manual `Cookie:` header fallback (masked in UI) |
+| `delivery_point_id` | *(blank)* | Optional EIC (`24Z...`) if auto-discovery fails |
+| `business_partner_id` | *(blank)* | Optional partner ID (`51000...`) if auto-discovery fails |
+| `hdo_primary` | *(blank)* | Primary HDO code from your ZSDIS contract (e.g. `259`) |
+| `hdo_water_heater` | *(blank)* | Optional boiler/water heater HDO code (e.g. `246`) |
+| `tariff_high_rate` | `0.18` | High tariff (VT) rate in €/kWh |
+| `tariff_low_rate` | `0.12` | Low tariff (NT) rate in €/kWh |
+| `update_hour` | *(random 4–12)* | Optional hour (`0–23`, Bratislava time). Leave blank for a random hour in `4–12`. |
+| `randomise_run_minute` | `true` | Pick a random minute (`1–59`) within `update_hour` |
+| `historical_import` | `true` | Backfill historical data on startup |
+| `historical_start_date` | `2024-01-01` | Backfill start date (`YYYY-MM-DD`) |
+| `force_reimport` | `false` | Reset import state and re-download history (auto-resets to `false`) |
+| `keep_alive_ping` | `false` | Ping portal every 20–40 min while idle (for manual cookie mode) |
+| `log_level` | `info` | Log verbosity (`trace`, `debug`, `info`, `notice`, `warning`, `error`, `fatal`) |
+
+## Home Assistant Energy Dashboard Setup
+
+This app publishes **external statistics** directly into the Home Assistant Recorder, so yesterday's hourly consumption appears on the exact hours it occurred:
+
+1. Go to **Settings → Dashboards → Energy**.
+2. Under **Electricity grid**, click **Add Consumption**.
+3. Choose one of the following:
+   - **Total consumption:** select `ZSDIS Consumption Total` (`zsdis_diportal:consumption_total`).
+   - **Split VT / NT tariffs (recommended):**
+     1. Add `ZSDIS Consumption VT (High Tariff)` (`zsdis_diportal:consumption_vt`) and set your High tariff price.
+     2. Add `ZSDIS Consumption NT (Low Tariff)` (`zsdis_diportal:consumption_nt`) and set your Low tariff price.
+4. Click **Save**.
+
+*Note: ZSDIS publishes each day's 15-minute data the following morning, so "Today" remains empty until tomorrow morning while "Yesterday" and historical days are populated automatically.*
+
+## Created Entities
+
+| Entity / Statistic | Purpose |
+|--------------------|---------|
+| `zsdis_diportal:consumption_total` | Hourly total consumption statistic (Energy Dashboard) |
+| `zsdis_diportal:consumption_vt` | Hourly High Tariff consumption statistic (Energy Dashboard) |
+| `zsdis_diportal:consumption_nt` | Hourly Low Tariff consumption statistic (Energy Dashboard) |
+| `sensor.zsdis_yesterday_total` | Yesterday's total kWh snapshot |
+| `sensor.zsdis_yesterday_vt` | Yesterday's VT kWh snapshot |
+| `sensor.zsdis_yesterday_nt` | Yesterday's NT kWh snapshot |
+| `sensor.zsdis_yesterday_cost` | Yesterday's estimated cost in EUR |
+| `sensor.zsdis_monthly_consumption` | Most recent billed monthly consumption in kWh |
+| `sensor.zsdis_current_tariff` | Current tariff (`high` / `low`) based on HDO schedule |
+| `sensor.zsdis_last_sync` | Timestamp of last successful sync |
+| `schedule.zsdis_nt_schedule` | Synced primary HDO schedule helper |
+| `schedule.zsdis_water_heater_schedule` | Synced water heater HDO schedule helper |
+
+## Troubleshooting
+
+- **Missing Energy Dashboard statistics after upgrading from 0.0.x:** Version `0.1.0` migrated from `sensor.zsdis_yesterday_*` recorder statistics to clean external statistics (`zsdis_diportal:consumption_*`). Update your Energy Dashboard Grid Consumption sources to select `zsdis_diportal:consumption_vt` and `zsdis_diportal:consumption_nt` (or `zsdis_diportal:consumption_total`), and optionally run with `force_reimport: true` once to backfill clean history.
+- **Debugging API payloads:** Set `log_level: debug` in Configuration to temporarily store raw portal responses in `/data/raw/` (automatically pruned after 7 days).
+
+## Privacy & Security
+
+- All connections to `www.diportal.sk`, `www.zsdis.sk`, and `api.2captcha.com` use standard verified TLS certificates.
+- Credentials (`twocaptcha_api_key`, `portal_password`, `cookie_string`) are masked in the Home Assistant UI and never logged.
+- Session cookies are stored locally in `/data/session.json` with `0600` permissions.

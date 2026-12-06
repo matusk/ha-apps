@@ -1,663 +1,722 @@
 #!/usr/bin/env python3
 """
-Home Assistant integration — posts sensor states and historical statistics
-via the HA Supervisor REST API.
+Home Assistant integration — publishes sensor states, schedule helpers,
+and external statistics via the HA Supervisor REST and WebSocket APIs.
 """
 
 import logging
 import os
-from datetime import datetime, timezone, timedelta, time
+import urllib.parse
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 
 import aiohttp
-import urllib.parse
+
+from hdo_parser import get_slovak_tz
 
 logger = logging.getLogger(__name__)
 
 HA_BASE = 'http://supervisor/core'
+HA_WS_URL = 'ws://supervisor/core/api/websocket'
+
+STATISTICS_CHUNK_SIZE = 2000
+
+STATISTIC_CONFIG = {
+    'total_kwh': {
+        'statistic_id': 'zsdis_diportal:consumption_total',
+        'name': 'ZSDIS Consumption Total',
+    },
+    'vt_kwh': {
+        'statistic_id': 'zsdis_diportal:consumption_vt',
+        'name': 'ZSDIS Consumption VT (High Tariff)',
+    },
+    'nt_kwh': {
+        'statistic_id': 'zsdis_diportal:consumption_nt',
+        'name': 'ZSDIS Consumption NT (Low Tariff)',
+    },
+}
+
+
+def _local_hour_to_utc(date_str: str, hour_int: int) -> datetime:
+    """Convert a local Europe/Bratislava date + hour into a UTC datetime."""
+    tz = get_slovak_tz()
+    base_date = date.fromisoformat(date_str)
+    if hour_int >= 24:
+        base_date += timedelta(days=hour_int // 24)
+        hour_int = hour_int % 24
+    local_dt = datetime(
+        base_date.year, base_date.month, base_date.day, hour_int, 0, 0, tzinfo=tz
+    )
+    return local_dt.astimezone(timezone.utc)
+
+
+def _day_start_utc(date_str: str) -> datetime:
+    """Return midnight Europe/Bratislava for date_str converted to UTC."""
+    return _local_hour_to_utc(date_str, 0)
+
+
+def _format_schedule_intervals(intervals: list[tuple[time, time]]) -> list[dict[str, str]]:
+    """
+    Convert (start, end) time tuples into HA schedule helper entries.
+
+    HA schedule helpers require from < to within a single 00:00:00–24:00:00 day,
+    so overnight intervals (e.g. 22:00–06:00) are split at midnight.
+    """
+    formatted: list[dict[str, str]] = []
+    for start, end in intervals:
+        if start <= end:
+            if start < end:
+                formatted.append({
+                    'from': start.strftime('%H:%M:%S'),
+                    'to': end.strftime('%H:%M:%S'),
+                })
+        else:
+            formatted.append({
+                'from': start.strftime('%H:%M:%S'),
+                'to': '24:00:00',
+            })
+            if end != time(0, 0):
+                formatted.append({
+                    'from': '00:00:00',
+                    'to': end.strftime('%H:%M:%S'),
+                })
+    return formatted
+
+
+def _parse_stat_start_utc(raw_start) -> Optional[datetime]:
+    """Parse recorder statistic 'start' (epoch ms or ISO string) into UTC datetime."""
+    if isinstance(raw_start, (int, float)):
+        # HA recorder WS returns milliseconds since epoch
+        seconds = raw_start / 1000.0 if raw_start > 1e11 else raw_start
+        return datetime.fromtimestamp(seconds, tz=timezone.utc)
+    if isinstance(raw_start, str):
+        try:
+            dt = datetime.fromisoformat(raw_start)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def _build_hourly_stats(
+    daily_records: list[dict],
+    field: str,
+    base_sum: float = 0.0,
+) -> list[dict]:
+    """
+    Build chronological hourly recorder statistics in UTC from daily records.
+
+    Aggregates 15-minute intervals into UTC hour buckets so DST transitions
+    never create duplicate timestamps.
+    """
+    utc_hourly_sums: dict[datetime, float] = {}
+
+    for record in sorted(daily_records, key=lambda r: r['date']):
+        date_str = record['date']
+        intervals = record.get('intervals')
+        if not intervals:
+            kwh = float(record.get(field, 0) or 0)
+            utc_start = _day_start_utc(date_str)
+            utc_hourly_sums[utc_start] = utc_hourly_sums.get(utc_start, 0.0) + kwh
+            continue
+
+        for iv in intervals:
+            kwh = float(iv.get('kwh', 0) or 0)
+            is_nt = bool(iv.get('is_nt', False))
+            if field == 'vt_kwh' and is_nt:
+                val = 0.0
+            elif field == 'nt_kwh' and not is_nt:
+                val = 0.0
+            else:
+                val = kwh
+
+            time_str = iv.get('measuredAt') or '00:00:00'
+            try:
+                hour_int = int(time_str.split(':')[0])
+            except ValueError:
+                hour_int = 0
+
+            utc_start = _local_hour_to_utc(date_str, hour_int)
+            utc_hourly_sums[utc_start] = utc_hourly_sums.get(utc_start, 0.0) + val
+
+    stats: list[dict] = []
+    cumulative = float(base_sum)
+    for utc_start in sorted(utc_hourly_sums.keys()):
+        val = utc_hourly_sums[utc_start]
+        cumulative += val
+        stats.append({
+            'start': utc_start.isoformat(),
+            'sum': round(cumulative, 3),
+            'state': round(val, 3),
+        })
+    return stats
 
 
 class HomeAssistantIntegration:
-  def __init__(self):
-    self.token = os.environ.get('SUPERVISOR_TOKEN', os.environ.get('HASSIO_TOKEN', ''))
-    self.base_url = HA_BASE
-    if not self.token:
-      logger.warning("SUPERVISOR_TOKEN not set — HA API calls will fail")
-    self._session = None
+    """Async client for Home Assistant Core & Supervisor APIs."""
 
-  @property
-  def _headers(self) -> dict:
-    return {
-      'Content-Type': 'application/json',
-      'Authorization': f'Bearer {self.token}',
-    }
+    def __init__(self):
+        self.token = os.environ.get('SUPERVISOR_TOKEN', os.environ.get('HASSIO_TOKEN', ''))
+        self.base_url = HA_BASE
+        if not self.token:
+            logger.warning("SUPERVISOR_TOKEN not set — HA API calls will fail")
+        self._session: Optional[aiohttp.ClientSession] = None
 
-  async def _get_session(self) -> aiohttp.ClientSession:
-    if self._session is None or self._session.closed:
-      self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
-    return self._session
-
-  async def close(self):
-    if self._session and not self._session.closed:
-      await self._session.close()
-
-  async def disable_force_reimport(self) -> bool:
-    """Set force_reimport to false via the Supervisor API so the App doesn't loop on restart."""
-    url = 'http://supervisor/addons/self/options'
-    info_url = 'http://supervisor/addons/self/info'
-    try:
-      session = await self._get_session()
-      
-      # First fetch current options
-      async with session.get(info_url, headers=self._headers) as resp:
-        if resp.status not in (200, 201):
-            return False
-        data = await resp.json()
-        current_options = data.get('data', {}).get('options', {})
-
-      # Update force_reimport
-      current_options['force_reimport'] = False
-      payload = {"options": current_options}
-
-      # POST back
-      async with session.post(url, headers=self._headers, json=payload) as resp:
-        ok = resp.status in (200, 201)
-        if not ok:
-          body = await resp.text()
-          logger.error(f"Supervisor API error {resp.status} updating options: {body[:200]}")
-        return ok
-    except Exception as e:
-      logger.error(f"Supervisor API connection error: {e}")
-      return False
-
-  async def _post(self, path: str, payload: dict) -> bool:
-    """POST to HA Supervisor API."""
-    url = f'{self.base_url}{path}'
-    try:
-      session = await self._get_session()
-      async with session.post(url, headers=self._headers, json=payload) as resp:
-        ok = resp.status in (200, 201)
-        if not ok:
-          body = await resp.text()
-          logger.error(f"HA API error {resp.status} for {path}: {body[:200]}")
-        return ok
-    except Exception as e:
-      logger.error(f"HA API connection error ({url}): {e}")
-      return False
-
-  async def _get(self, path: str) -> Optional[dict]:
-    """GET from HA Supervisor API. Returns parsed JSON or None on error."""
-    url = f'{self.base_url}{path}'
-    try:
-      session = await self._get_session()
-      async with session.get(url, headers=self._headers) as resp:
-        if resp.status == 200:
-          return await resp.json()
-        else:
-          body = await resp.text()
-          logger.error(f"HA API error {resp.status} for {path}: {body[:200]}")
-          return None
-    except Exception as e:
-      logger.error(f"HA API connection error ({url}): {e}")
-      return None
-
-  async def set_state(
-    self,
-    entity_id: str,
-    state,
-    attributes: Optional[dict] = None,
-  ) -> bool:
-    """Set a sensor state in HA via the States API."""
-    payload: dict = {'state': str(state)}
-    if attributes:
-      payload['attributes'] = attributes
-    ok = await self._post(f'/api/states/{entity_id}', payload)
-    if ok:
-      logger.debug(f"{entity_id} = {state}")
-    return ok
-
-
-  # ─── Schedule helper integration ─────────────────────────────────────────
-
-  async def sync_schedule_helper(self, name: str, icon: str, intervals: list[tuple[time, time]]) -> Optional[str]:
-    """
-    Connect to HA WebSocket API to create or update a schedule helper.
-    intervals: list of (start_time, end_time) representing the NT windows.
-    Returns the entity_id of the helper, or None on failure.
-    """
-    if not self.token:
-      return None
-
-    # Format the days dictionary
-    day_schedule = []
-    for start, end in intervals:
-      day_schedule.append({"from": start.strftime("%H:%M:%S"), "to": end.strftime("%H:%M:%S")})
-    
-    schedule_data = {day: day_schedule for day in ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']}
-    schedule_data['name'] = name
-    schedule_data['icon'] = icon
-
-    try:
-      session = await self._get_session()
-      async with session.ws_connect('ws://supervisor/core/api/websocket') as ws:
-        msg = await ws.receive_json()
-        await ws.send_json({"type": "auth", "access_token": self.token})
-        msg = await ws.receive_json()
-        if msg.get('type') != 'auth_ok':
-          logger.error(f"WS auth failed: {msg}")
-          return None
-        
-        await ws.send_json({"id": 1, "type": "schedule/list"})
-        msg = await ws.receive_json()
-        existing = msg.get('result', [])
-        
-        target_id = None
-        for item in existing:
-          if item.get('name') == name:
-            target_id = item.get('id')
-            break
-        
-        if target_id:
-          payload = {"id": 2, "type": "schedule/update", "schedule_id": target_id}
-          payload.update(schedule_data)
-        else:
-          payload = {"id": 2, "type": "schedule/create"}
-          payload.update(schedule_data)
-          
-        await ws.send_json(payload)
-        resp = await ws.receive_json()
-        if not resp.get('success'):
-          logger.error(f"Failed to sync schedule helper {name}: {resp}")
-          return None
-        
-        result_id = resp.get('result', {}).get('id')
-        if result_id:
-          return f"schedule.{result_id}"
-        return None
-    except Exception as e:
-      logger.error(f"Error syncing schedule helper {name}: {e}")
-      return None
-
-  async def get_schedule_state(self, entity_id: str) -> Optional[str]:
-    if not entity_id:
-      return None
-    data = await self._get(f'/api/states/{entity_id}')
-    if data is None:
-      return None
-    state = data.get('state')
-    if state not in ('on', 'off'):
-      logger.warning(f"Schedule entity {entity_id!r} returned unexpected state: {state!r}")
-      return None
-    return state
-
-  async def get_schedule_intervals(self, entity_id: str) -> list[tuple[time, time]]:
-    if not entity_id:
-      return []
-
-    end_time = datetime.now(tz=timezone.utc)
-    start_time = end_time - timedelta(hours=25)
-
-    path = (
-      f'/api/history/period/{urllib.parse.quote(start_time.isoformat())}'
-      f'?filter_entity_id={entity_id}'
-      f'&end_time={urllib.parse.quote(end_time.isoformat())}'
-      f'&minimal_response=true'
-      f'&no_attributes=true'
-    )
-
-    data = await self._get(path)
-    if not data or not isinstance(data, list) or not data[0]:
-      logger.warning(f"No history found for schedule entity {entity_id!r}.")
-      return []
-
-    records = data[0]
-    transitions: list[tuple[str, time]] = []
-    for record in records:
-      state = record.get('state')
-      last_changed = record.get('last_changed')
-      if state not in ('on', 'off') or not last_changed:
-        continue
-      try:
-        dt = datetime.fromisoformat(last_changed)
-        local_time = dt.astimezone().time().replace(second=0, microsecond=0)
-        transitions.append((state, local_time))
-      except (ValueError, TypeError):
-        continue
-
-    if not transitions:
-      return []
-
-    intervals: list[tuple[time, time]] = []
-    on_start: Optional[time] = None
-
-    for state, t in transitions:
-      if state == 'on' and on_start is None:
-        on_start = t
-      elif state == 'off' and on_start is not None:
-        intervals.append((on_start, t))
-        on_start = None
-
-    if on_start is not None:
-      current_data = await self._get(f'/api/states/{entity_id}')
-      if current_data:
-        next_event_str = current_data.get('attributes', {}).get('next_event')
-        if next_event_str:
-          try:
-            next_event = datetime.fromisoformat(next_event_str).astimezone().time().replace(
-              second=0, microsecond=0
-            )
-            intervals.append((on_start, next_event))
-          except (ValueError, TypeError):
-            pass
-
-    return intervals
-
-  # ─── Energy sensors ───────────────────────────────────────────────────────
-
-  async def publish_energy_sensors(
-    self,
-    date_str: str,
-    total_kwh: float,
-    vt_kwh: float,
-    nt_kwh: float,
-    cost_eur: float,
-    monthly_kwh: Optional[float],
-    tariff_high_rate: float,
-    tariff_low_rate: float,
-  ) -> bool:
-    """
-    Publish all energy-related sensors for a given date.
-
-    date_str: ISO date string, e.g. '2026-06-25'
-    vt_kwh / nt_kwh: high/low tariff consumption derived from HA schedule helper
-    monthly_kwh: current-month billed consumption (optional, from portal history API)
-    """
-    ts = datetime.now(tz=timezone.utc).isoformat()
-    success = True
-
-    sensors = [
-      (
-        'sensor.zsdis_yesterday_total',
-        round(total_kwh, 3),
-        {
-          'friendly_name': 'ZSDIS Yesterday Total',
-          'unit_of_measurement': 'kWh',
-          'device_class': 'energy',
-          'state_class': 'total',
-          'icon': 'mdi:lightning-bolt',
-          'data_date': date_str,
-          'last_update': ts,
-          'source': 'diportal.sk',
-        },
-      ),
-      (
-        'sensor.zsdis_yesterday_vt',
-        round(vt_kwh, 3),
-        {
-          'friendly_name': 'ZSDIS Yesterday VT (high tariff)',
-          'unit_of_measurement': 'kWh',
-          'device_class': 'energy',
-          'state_class': 'total',
-          'icon': 'mdi:lightning-bolt-circle',
-          'data_date': date_str,
-          'last_update': ts,
-        },
-      ),
-      (
-        'sensor.zsdis_yesterday_nt',
-        round(nt_kwh, 3),
-        {
-          'friendly_name': 'ZSDIS Yesterday NT (low tariff)',
-          'unit_of_measurement': 'kWh',
-          'device_class': 'energy',
-          'state_class': 'total',
-          'icon': 'mdi:lightning-bolt-outline',
-          'data_date': date_str,
-          'last_update': ts,
-        },
-      ),
-      (
-        'sensor.zsdis_yesterday_cost',
-        round(cost_eur, 4),
-        {
-          'friendly_name': 'ZSDIS Yesterday Cost',
-          'unit_of_measurement': 'EUR',
-          'device_class': 'monetary',
-          'state_class': 'total',
-          'icon': 'mdi:currency-eur',
-          'high_rate_eur': round(tariff_high_rate, 4),
-          'low_rate_eur': round(tariff_low_rate, 4),
-          'vt_cost': round(vt_kwh * tariff_high_rate, 4),
-          'nt_cost': round(nt_kwh * tariff_low_rate, 4),
-          'data_date': date_str,
-          'last_update': ts,
-        },
-      ),
-      (
-        'sensor.zsdis_last_sync',
-        ts,
-        {
-          'friendly_name': 'ZSDIS Last Sync',
-          'device_class': 'timestamp',
-          'icon': 'mdi:sync',
-          'last_data_date': date_str,
-        },
-      ),
-    ]
-
-    if monthly_kwh is not None:
-      sensors.append((
-        'sensor.zsdis_monthly_consumption',
-        round(monthly_kwh, 3),
-        {
-          'friendly_name': 'ZSDIS Monthly Consumption',
-          'unit_of_measurement': 'kWh',
-          'device_class': 'energy',
-          'state_class': 'total',
-          'icon': 'mdi:calendar-month',
-          'last_update': ts,
+    @property
+    def _headers(self) -> dict[str, str]:
+        return {
+            'Content-Type': 'application/json',
+            'Authorization': f'Bearer {self.token}',
         }
-      ))
 
-    for entity_id, state, attrs in sensors:
-      ok = await self.set_state(entity_id, state, attrs)
-      success = success and ok
-
-    return success
-
-  async def publish_tariff_sensors(
-    self,
-    current_tariff: str,
-    next_switch: str,
-    hdo_primary_active: bool,
-    primary_code: str,
-  ) -> bool:
-    """
-    Publish HDO-based tariff sensors.
-
-    current_tariff: 'high' or 'low'
-    next_switch: 'HH:MM' string of the next tariff switch, or 'unknown'
-    """
-    ts = datetime.now(tz=timezone.utc).isoformat()
-    success = True
-    sensors = []
-
-    if primary_code:
-      sensors.append((
-        'sensor.zsdis_current_tariff',
-        current_tariff,
-        {
-          'friendly_name': f'ZSDIS Current Tariff ({primary_code})',
-          'icon': 'mdi:transmission-tower' if current_tariff == 'high' else 'mdi:transmission-tower-off',
-          'hdo_code': primary_code,
-          'next_switch': next_switch,
-          'last_update': ts,
-        },
-      ))
-
-    for entity_id, state, attrs in sensors:
-      ok = await self.set_state(entity_id, state, attrs)
-      success = success and ok
-
-    return success
-
-  # ─── Historical statistics ────────────────────────────────────────────────
-
-  async def get_latest_statistic_sum(self, entity_id: str) -> float:
-    """
-    Query HA recorder for the most recent cumulative sum of a statistic sensor.
-    Returns 0.0 if no statistics exist yet (first import).
-    """
-    try:
-      session = await self._get_session()
-      async with session.ws_connect('ws://supervisor/core/api/websocket') as ws:
-        msg = await ws.receive_json()
-        await ws.send_json({"type": "auth", "access_token": self.token})
-        msg = await ws.receive_json()
-        if msg.get('type') != 'auth_ok':
-          return 0.0
-
-        # Get the last 2 days of statistics to find the latest sum
-        end_dt = datetime.now(tz=timezone.utc)
-        start_dt = end_dt - timedelta(days=2)
-        await ws.send_json({
-          'id': 1,
-          'type': 'recorder/statistics_during_period',
-          'start_time': start_dt.isoformat(),
-          'end_time': end_dt.isoformat(),
-          'statistic_ids': [entity_id],
-          'period': 'hour',
-          'types': ['sum'],
-        })
-        resp = await ws.receive_json()
-        stats = resp.get('result', {}).get(entity_id, [])
-        if stats:
-          return float(stats[-1].get('sum') or 0.0)
-    except Exception as e:
-      logger.warning(f"Could not read latest sum for {entity_id}: {e}")
-    return 0.0
-
-  async def import_day_statistics(self, day_record: dict) -> bool:
-    """
-    Import a single day's data into HA recorder statistics, correctly continuing
-    the running cumulative sum from whatever was previously stored.
-
-    day_record must contain: {'date': 'YYYY-MM-DD', 'total_kwh': X, 'vt_kwh': Y,
-                              'nt_kwh': Z, 'intervals': [...]}
-    """
-    if not day_record or not self.token:
-      return False
-
-    sensor_map = {
-      'sensor.zsdis_yesterday_total': 'total_kwh',
-      'sensor.zsdis_yesterday_vt': 'vt_kwh',
-      'sensor.zsdis_yesterday_nt': 'nt_kwh',
-    }
-
-    all_ok = True
-
-    try:
-      session = await self._get_session()
-      async with session.ws_connect('ws://supervisor/core/api/websocket') as ws:
-        msg = await ws.receive_json()
-        await ws.send_json({"type": "auth", "access_token": self.token})
-        msg = await ws.receive_json()
-        if msg.get('type') != 'auth_ok':
-          logger.error(f"WS auth failed for daily statistics import: {msg}")
-          return False
-
-        # Fetch current cumulative sums for each sensor in one connection
-        end_dt = datetime.now(tz=timezone.utc)
-        start_dt = end_dt - timedelta(days=2)
-        await ws.send_json({
-          'id': 1,
-          'type': 'recorder/statistics_during_period',
-          'start_time': start_dt.isoformat(),
-          'end_time': end_dt.isoformat(),
-          'statistic_ids': list(sensor_map.keys()),
-          'period': 'hour',
-          'types': ['sum'],
-        })
-        sum_resp = await ws.receive_json()
-        sum_result = sum_resp.get('result', {})
-
-        msg_id = 2
-        for entity_id, field in sensor_map.items():
-          # Get current running total
-          existing = sum_result.get(entity_id, [])
-          base_sum = float(existing[-1].get('sum') or 0.0) if existing else 0.0
-
-          intervals = day_record.get('intervals')
-          stats = []
-
-          if intervals:
-            # Build hourly stats from 15-min intervals
-            hourly_sums: dict[str, float] = {}
-            for iv in intervals:
-              kwh = float(iv.get('kwh', 0))
-              is_nt = iv.get('is_nt', False)
-              if field == 'vt_kwh' and is_nt:
-                val = 0.0
-              elif field == 'nt_kwh' and not is_nt:
-                val = 0.0
-              else:
-                val = kwh
-              hour_str = (iv.get('measuredAt') or '00:00:00').split(':')[0]
-              hourly_sums[hour_str] = hourly_sums.get(hour_str, 0.0) + val
-
-            cumulative = base_sum
-            for hour_str in sorted(hourly_sums.keys()):
-              val = hourly_sums[hour_str]
-              cumulative += val
-              stats.append({
-                'start': f"{day_record['date']}T{hour_str}:00:00+00:00",
-                'sum': round(cumulative, 3),
-                'state': round(val, 3),
-              })
-          else:
-            # Fallback: single daily entry at midnight
-            kwh = float(day_record.get(field, 0) or 0)
-            stats.append({
-              'start': f"{day_record['date']}T00:00:00+00:00",
-              'sum': round(base_sum + kwh, 3),
-              'state': round(kwh, 3),
-            })
-
-          payload = {
-            'id': msg_id,
-            'type': 'recorder/import_statistics',
-            'metadata': {
-              'statistic_id': entity_id,
-              'name': entity_id.replace('sensor.', '').replace('_', ' ').title(),
-              'source': 'recorder',
-              'unit_of_measurement': 'kWh',
-              'has_mean': False,
-              'has_sum': True,
-            },
-            'stats': stats,
-          }
-          msg_id += 1
-
-          await ws.send_json(payload)
-          resp = await ws.receive_json()
-          if not resp.get('success'):
-            logger.error(f"Daily stat import failed for {entity_id}: {resp}")
-            all_ok = False
-          else:
-            day_kwh = float(day_record.get(field, 0) or 0)
-            logger.info(
-              f"  Stats updated: {entity_id} +{day_kwh:.3f} kWh "
-              f"(running total: {base_sum + day_kwh:.3f} kWh)"
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=15)
             )
+        return self._session
 
-    except Exception as e:
-      logger.error(f"Error importing daily statistics: {e}")
-      return False
+    async def close(self) -> None:
+        if self._session and not self._session.closed:
+            await self._session.close()
+            self._session = None
 
-    return all_ok
+    async def disable_force_reimport(self) -> bool:
+        """Set force_reimport to false via the Supervisor API so the app does not loop."""
+        url = 'http://supervisor/addons/self/options'
+        info_url = 'http://supervisor/addons/self/info'
+        try:
+            session = await self._get_session()
+            async with session.get(info_url, headers=self._headers) as resp:
+                if resp.status not in (200, 201):
+                    return False
+                data = await resp.json()
+                current_options = data.get('data', {}).get('options', {})
 
-  async def import_historical_statistics(self, daily_records: list) -> bool:
-    """
-    Import historical energy data using HA's recorder statistics import API.
-    Backfills the Energy Dashboard without flooding the state log.
+            current_options['force_reimport'] = False
+            payload = {"options": current_options}
 
-    Each record must contain: {'date': 'YYYY-MM-DD', 'total_kwh': X, 'vt_kwh': Y, 'nt_kwh': Z}
-    """
-    if not daily_records or not self.token:
-      return True
+            async with session.post(url, headers=self._headers, json=payload) as resp:
+                ok = resp.status in (200, 201)
+                if not ok:
+                    body = await resp.text()
+                    logger.error(f"Supervisor API error {resp.status} updating options: {body[:200]}")
+                return ok
+        except Exception as e:
+            logger.error(f"Supervisor API connection error: {e}")
+            return False
 
-    sensor_map = {
-      'sensor.zsdis_yesterday_total': 'total_kwh',
-      'sensor.zsdis_yesterday_vt': 'vt_kwh',
-      'sensor.zsdis_yesterday_nt': 'nt_kwh',
-    }
+    async def _post(self, path: str, payload: dict) -> bool:
+        """POST to HA Core REST API."""
+        url = f'{self.base_url}{path}'
+        try:
+            session = await self._get_session()
+            async with session.post(url, headers=self._headers, json=payload) as resp:
+                ok = resp.status in (200, 201)
+                if not ok:
+                    body = await resp.text()
+                    logger.error(f"HA API error {resp.status} for {path}: {body[:200]}")
+                return ok
+        except Exception as e:
+            logger.error(f"HA API connection error ({url}): {e}")
+            return False
 
-    all_ok = True
-    
-    try:
-      session = await self._get_session()
-      async with session.ws_connect('ws://supervisor/core/api/websocket') as ws:
-        # Auth
-        msg = await ws.receive_json()
-        await ws.send_json({"type": "auth", "access_token": self.token})
-        msg = await ws.receive_json()
-        if msg.get('type') != 'auth_ok':
-          logger.error(f"WS auth failed for statistics import: {msg}")
-          return False
+    async def _get(self, path: str, quiet_404: bool = False) -> Optional[dict]:
+        """GET from HA Core REST API. Returns parsed JSON or None on error."""
+        url = f'{self.base_url}{path}'
+        try:
+            session = await self._get_session()
+            async with session.get(url, headers=self._headers) as resp:
+                if resp.status == 200:
+                    return await resp.json()
+                if resp.status == 404 and quiet_404:
+                    return None
+                body = await resp.text()
+                logger.error(f"HA API error {resp.status} for {path}: {body[:200]}")
+                return None
+        except Exception as e:
+            logger.error(f"HA API connection error ({url}): {e}")
+            return None
 
-        msg_id = 3
-        for entity_id, field in sensor_map.items():
-          stats = []
-          cumulative = 0.0
-          for record in sorted(daily_records, key=lambda r: r['date']):
-            intervals = record.get('intervals')
-            if not intervals:
-              # Fallback to daily total if intervals are missing
-              kwh = float(record.get(field, 0) or 0)
-              cumulative += kwh
-              dt_str = f"{record['date']}T00:00:00+00:00"
-              stats.append({
-                'start': dt_str,
-                'sum': round(cumulative, 3),
-                'state': round(kwh, 3),
-              })
-              continue
+    async def entity_exists(self, entity_id: str) -> bool:
+        """Return True if an entity currently exists in Home Assistant state machine."""
+        if not self.token or not entity_id:
+            return False
+        data = await self._get(f'/api/states/{entity_id}', quiet_404=True)
+        return data is not None
 
-            hourly_sums = {}
-            for interval in intervals:
-              kwh = float(interval.get('kwh', 0))
-              is_nt = interval.get('is_nt', False)
-              
-              if field == 'vt_kwh' and is_nt:
-                val = 0.0
-              elif field == 'nt_kwh' and not is_nt:
-                val = 0.0
-              else:
-                val = kwh
-              
-              time_str = interval.get('measuredAt', '00:00:00')
-              hour_str = time_str.split(':')[0]
-              
-              if hour_str not in hourly_sums:
-                  hourly_sums[hour_str] = 0.0
-              hourly_sums[hour_str] += val
+    async def set_state(
+        self,
+        entity_id: str,
+        state,
+        attributes: Optional[dict] = None,
+    ) -> bool:
+        """Set a sensor state in HA via the States API."""
+        payload: dict = {'state': str(state)}
+        if attributes:
+            payload['attributes'] = attributes
+        ok = await self._post(f'/api/states/{entity_id}', payload)
+        if ok:
+            logger.debug(f"{entity_id} = {state}")
+        return ok
 
-            for hour_str in sorted(hourly_sums.keys()):
-              val = hourly_sums[hour_str]
-              cumulative += val
-              dt_str = f"{record['date']}T{hour_str}:00:00+00:00"
-              stats.append({
-                'start': dt_str,
-                'sum': round(cumulative, 3),
-                'state': round(val, 3),
-              })
+    # ─── Schedule helper integration ──────────────────────────────────────────
 
-          payload = {
-            'id': msg_id,
-            'type': 'recorder/import_statistics',
-            'metadata': {
-              'statistic_id': entity_id,
-              'name': entity_id.replace('sensor.', '').replace('_', ' ').title(),
-              'source': 'recorder',
-              'unit_of_measurement': 'kWh',
-              'has_mean': False,
-              'has_sum': True,
-            },
-            'stats': stats,
-          }
-          msg_id += 1
+    async def sync_schedule_helper(
+        self,
+        name: str,
+        icon: str,
+        intervals: list[tuple[time, time]],
+    ) -> Optional[str]:
+        """
+        Connect to HA WebSocket API to create or update a schedule helper.
+        Returns the entity_id of the helper, or None on failure.
+        """
+        if not self.token:
+            return None
 
-          await ws.send_json(payload)
-          resp = await ws.receive_json()
-          
-          if not resp.get('success'):
-            logger.error(f"Historical import failed for {entity_id}: {resp}")
-            all_ok = False
-          else:
-            logger.info(f"  Historical import OK: {entity_id} ({len(stats)} days)")
+        day_schedule = _format_schedule_intervals(intervals)
+        schedule_data: dict = {
+            day: day_schedule
+            for day in (
+                'monday',
+                'tuesday',
+                'wednesday',
+                'thursday',
+                'friday',
+                'saturday',
+                'sunday',
+            )
+        }
+        schedule_data['name'] = name
+        schedule_data['icon'] = icon
 
-    except Exception as e:
-      logger.error(f"Error connecting to WS for historical import: {e}")
-      return False
+        try:
+            session = await self._get_session()
+            async with session.ws_connect(HA_WS_URL) as ws:
+                await ws.receive_json()
+                await ws.send_json({"type": "auth", "access_token": self.token})
+                msg = await ws.receive_json()
+                if msg.get('type') != 'auth_ok':
+                    logger.error(f"WS auth failed: {msg}")
+                    return None
 
-    return all_ok
+                await ws.send_json({"id": 1, "type": "schedule/list"})
+                msg = await ws.receive_json()
+                existing = msg.get('result', [])
+
+                target_id = None
+                for item in existing:
+                    if item.get('name') == name:
+                        target_id = item.get('id')
+                        break
+
+                if target_id:
+                    payload: dict = {"id": 2, "type": "schedule/update", "schedule_id": target_id}
+                else:
+                    payload = {"id": 2, "type": "schedule/create"}
+                payload.update(schedule_data)
+
+                await ws.send_json(payload)
+                resp = await ws.receive_json()
+                if not resp.get('success'):
+                    logger.error(f"Failed to sync schedule helper {name}: {resp}")
+                    return None
+
+                result_id = resp.get('result', {}).get('id')
+                if result_id:
+                    return f"schedule.{result_id}"
+                return None
+        except Exception as e:
+            logger.error(f"Error syncing schedule helper {name}: {e}")
+            return None
+
+    async def get_schedule_state(self, entity_id: str) -> Optional[str]:
+        if not entity_id:
+            return None
+        data = await self._get(f'/api/states/{entity_id}')
+        if data is None:
+            return None
+        state = data.get('state')
+        if state not in ('on', 'off'):
+            logger.warning(f"Schedule entity {entity_id!r} returned unexpected state: {state!r}")
+            return None
+        return state
+
+    async def get_schedule_intervals(self, entity_id: str) -> list[tuple[time, time]]:
+        if not entity_id:
+            return []
+
+        end_time = datetime.now(tz=timezone.utc)
+        start_time = end_time - timedelta(hours=25)
+
+        path = (
+            f'/api/history/period/{urllib.parse.quote(start_time.isoformat())}'
+            f'?filter_entity_id={entity_id}'
+            f'&end_time={urllib.parse.quote(end_time.isoformat())}'
+            f'&minimal_response=true'
+            f'&no_attributes=true'
+        )
+
+        data = await self._get(path)
+        if not data or not isinstance(data, list) or not data[0]:
+            logger.warning(f"No history found for schedule entity {entity_id!r}.")
+            return []
+
+        records = data[0]
+        transitions: list[tuple[str, time]] = []
+        tz = get_slovak_tz()
+        for record in records:
+            state = record.get('state')
+            last_changed = record.get('last_changed')
+            if state not in ('on', 'off') or not last_changed:
+                continue
+            try:
+                dt = datetime.fromisoformat(last_changed)
+                local_time = dt.astimezone(tz).time().replace(second=0, microsecond=0)
+                transitions.append((state, local_time))
+            except (ValueError, TypeError):
+                continue
+
+        if not transitions:
+            return []
+
+        intervals: list[tuple[time, time]] = []
+        on_start: Optional[time] = None
+
+        for state, t in transitions:
+            if state == 'on' and on_start is None:
+                on_start = t
+            elif state == 'off' and on_start is not None:
+                intervals.append((on_start, t))
+                on_start = None
+
+        if on_start is not None:
+            current_data = await self._get(f'/api/states/{entity_id}')
+            if current_data:
+                next_event_str = current_data.get('attributes', {}).get('next_event')
+                if next_event_str:
+                    try:
+                        next_event = (
+                            datetime.fromisoformat(next_event_str)
+                            .astimezone(tz)
+                            .time()
+                            .replace(second=0, microsecond=0)
+                        )
+                        intervals.append((on_start, next_event))
+                    except (ValueError, TypeError):
+                        pass
+
+        return intervals
+
+    # ─── Energy sensors ───────────────────────────────────────────────────────
+
+    async def publish_energy_sensors(
+        self,
+        date_str: str,
+        total_kwh: float,
+        vt_kwh: float,
+        nt_kwh: float,
+        cost_eur: float,
+        monthly_kwh: Optional[float],
+        tariff_high_rate: float,
+        tariff_low_rate: float,
+    ) -> bool:
+        """
+        Publish daily snapshot energy sensors.
+
+        Note: these represent yesterday's daily totals (not monotonic counters),
+        so state_class='total' is intentionally omitted to prevent Recorder from
+        computing negative deltas. Long-term Energy Dashboard history is stored in
+        external statistics (zsdis_diportal:consumption_*).
+        """
+        ts = datetime.now(tz=timezone.utc).isoformat()
+        success = True
+
+        sensors = [
+            (
+                'sensor.zsdis_yesterday_total',
+                round(total_kwh, 3),
+                {
+                    'friendly_name': 'ZSDIS Yesterday Total',
+                    'unit_of_measurement': 'kWh',
+                    'device_class': 'energy',
+                    'icon': 'mdi:lightning-bolt',
+                    'data_date': date_str,
+                    'last_update': ts,
+                    'source': 'diportal.sk',
+                    'statistic_id': STATISTIC_CONFIG['total_kwh']['statistic_id'],
+                },
+            ),
+            (
+                'sensor.zsdis_yesterday_vt',
+                round(vt_kwh, 3),
+                {
+                    'friendly_name': 'ZSDIS Yesterday VT (high tariff)',
+                    'unit_of_measurement': 'kWh',
+                    'device_class': 'energy',
+                    'icon': 'mdi:lightning-bolt-circle',
+                    'data_date': date_str,
+                    'last_update': ts,
+                    'statistic_id': STATISTIC_CONFIG['vt_kwh']['statistic_id'],
+                },
+            ),
+            (
+                'sensor.zsdis_yesterday_nt',
+                round(nt_kwh, 3),
+                {
+                    'friendly_name': 'ZSDIS Yesterday NT (low tariff)',
+                    'unit_of_measurement': 'kWh',
+                    'device_class': 'energy',
+                    'icon': 'mdi:lightning-bolt-outline',
+                    'data_date': date_str,
+                    'last_update': ts,
+                    'statistic_id': STATISTIC_CONFIG['nt_kwh']['statistic_id'],
+                },
+            ),
+            (
+                'sensor.zsdis_yesterday_cost',
+                round(cost_eur, 4),
+                {
+                    'friendly_name': 'ZSDIS Yesterday Cost',
+                    'unit_of_measurement': 'EUR',
+                    'device_class': 'monetary',
+                    'icon': 'mdi:currency-eur',
+                    'high_rate_eur': round(tariff_high_rate, 4),
+                    'low_rate_eur': round(tariff_low_rate, 4),
+                    'vt_cost': round(vt_kwh * tariff_high_rate, 4),
+                    'nt_cost': round(nt_kwh * tariff_low_rate, 4),
+                    'data_date': date_str,
+                    'last_update': ts,
+                },
+            ),
+            (
+                'sensor.zsdis_last_sync',
+                ts,
+                {
+                    'friendly_name': 'ZSDIS Last Sync',
+                    'device_class': 'timestamp',
+                    'icon': 'mdi:sync',
+                    'last_data_date': date_str,
+                },
+            ),
+        ]
+
+        if monthly_kwh is not None:
+            sensors.append((
+                'sensor.zsdis_monthly_consumption',
+                round(monthly_kwh, 3),
+                {
+                    'friendly_name': 'ZSDIS Monthly Consumption',
+                    'unit_of_measurement': 'kWh',
+                    'device_class': 'energy',
+                    'icon': 'mdi:calendar-month',
+                    'last_update': ts,
+                },
+            ))
+
+        for entity_id, state, attrs in sensors:
+            ok = await self.set_state(entity_id, state, attrs)
+            success = success and ok
+
+        return success
+
+    async def publish_tariff_sensors(
+        self,
+        current_tariff: str,
+        next_switch: str,
+        hdo_primary_active: bool,
+        primary_code: str,
+    ) -> bool:
+        """Publish HDO-based tariff sensor."""
+        ts = datetime.now(tz=timezone.utc).isoformat()
+        success = True
+
+        if primary_code:
+            ok = await self.set_state(
+                'sensor.zsdis_current_tariff',
+                current_tariff,
+                {
+                    'friendly_name': f'ZSDIS Current Tariff ({primary_code})',
+                    'icon': (
+                        'mdi:transmission-tower'
+                        if current_tariff == 'high'
+                        else 'mdi:transmission-tower-off'
+                    ),
+                    'hdo_code': primary_code,
+                    'next_switch': next_switch,
+                    'hdo_primary_active': hdo_primary_active,
+                    'last_update': ts,
+                },
+            )
+            success = success and ok
+
+        return success
+
+    # ─── External Recorder Statistics ─────────────────────────────────────────
+
+    def _build_metadata(self, field: str) -> dict:
+        cfg = STATISTIC_CONFIG[field]
+        return {
+            'statistic_id': cfg['statistic_id'],
+            'name': cfg['name'],
+            'source': 'zsdis_diportal',
+            'unit_of_measurement': 'kWh',
+            'unit_class': 'energy',
+            'mean_type': 0,
+            'has_sum': True,
+        }
+
+    async def _fetch_base_sums_before(
+        self,
+        ws,
+        before_utc: datetime,
+        msg_id_start: int = 1,
+    ) -> tuple[dict[str, float], int]:
+        """
+        Query HA recorder for the latest cumulative sum strictly before *before_utc*.
+
+        Checks the last 30 days at hourly resolution first, falling back to 10 years
+        at daily resolution so long outages never reset the running sum.
+        """
+        stat_ids = [cfg['statistic_id'] for cfg in STATISTIC_CONFIG.values()]
+        base_sums = {sid: 0.0 for sid in stat_ids}
+        msg_id = msg_id_start
+
+        for lookback_days, period in ((30, 'hour'), (3650, 'day')):
+            missing_ids = [sid for sid, val in base_sums.items() if val == 0.0]
+            if not missing_ids:
+                break
+
+            start_dt = before_utc - timedelta(days=lookback_days)
+            await ws.send_json({
+                'id': msg_id,
+                'type': 'recorder/statistics_during_period',
+                'start_time': start_dt.isoformat(),
+                'end_time': before_utc.isoformat(),
+                'statistic_ids': missing_ids,
+                'period': period,
+                'types': ['sum'],
+            })
+            msg_id += 1
+            resp = await ws.receive_json()
+            result = resp.get('result') or {}
+
+            for sid in missing_ids:
+                rows = result.get(sid) or []
+                valid_rows = []
+                for row in rows:
+                    row_dt = _parse_stat_start_utc(row.get('start'))
+                    if row_dt is None or row_dt < before_utc:
+                        valid_rows.append(row)
+                if valid_rows:
+                    base_sums[sid] = float(valid_rows[-1].get('sum') or 0.0)
+
+        return base_sums, msg_id
+
+    async def _send_stats_chunked(
+        self,
+        ws,
+        metadata: dict,
+        stats: list[dict],
+        msg_id_start: int,
+    ) -> tuple[bool, int]:
+        """Send statistics to recorder/import_statistics in chunks of STATISTICS_CHUNK_SIZE."""
+        if not stats:
+            return True, msg_id_start
+
+        msg_id = msg_id_start
+        all_ok = True
+        for i in range(0, len(stats), STATISTICS_CHUNK_SIZE):
+            chunk = stats[i:i + STATISTICS_CHUNK_SIZE]
+            await ws.send_json({
+                'id': msg_id,
+                'type': 'recorder/import_statistics',
+                'metadata': metadata,
+                'stats': chunk,
+            })
+            msg_id += 1
+            resp = await ws.receive_json()
+            if not resp.get('success'):
+                logger.error(
+                    f"Statistics import failed for {metadata['statistic_id']}: {resp}"
+                )
+                all_ok = False
+        return all_ok, msg_id
+
+    async def import_day_statistics(self, day_record: dict) -> bool:
+        """
+        Import a single day's data into HA external statistics, continuing
+        the running cumulative sum from before that day.
+        """
+        if not day_record or not self.token:
+            return False
+
+        return await self.import_historical_statistics([day_record], reset_sums=False)
+
+    async def import_historical_statistics(
+        self,
+        daily_records: list[dict],
+        reset_sums: bool = True,
+    ) -> bool:
+        """
+        Import one or more days into HA external recorder statistics.
+
+        When *reset_sums* is True (fresh historical backfill), cumulative sums start
+        from 0.0. When False (incremental batch or single-day import), existing
+        cumulative sums strictly before the earliest imported record are queried
+        and continued seamlessly.
+        """
+        if not daily_records or not self.token:
+            return True
+
+        sorted_records = sorted(daily_records, key=lambda r: r['date'])
+        earliest_utc = _day_start_utc(sorted_records[0]['date'])
+        all_ok = True
+
+        try:
+            session = await self._get_session()
+            async with session.ws_connect(HA_WS_URL) as ws:
+                await ws.receive_json()
+                await ws.send_json({"type": "auth", "access_token": self.token})
+                msg = await ws.receive_json()
+                if msg.get('type') != 'auth_ok':
+                    logger.error(f"WS auth failed for statistics import: {msg}")
+                    return False
+
+                msg_id = 1
+                if reset_sums:
+                    base_sums = {
+                        cfg['statistic_id']: 0.0 for cfg in STATISTIC_CONFIG.values()
+                    }
+                else:
+                    base_sums, msg_id = await self._fetch_base_sums_before(
+                        ws, earliest_utc, msg_id_start=msg_id
+                    )
+
+                for field, cfg in STATISTIC_CONFIG.items():
+                    sid = cfg['statistic_id']
+                    base_sum = base_sums.get(sid, 0.0)
+                    stats = _build_hourly_stats(sorted_records, field, base_sum=base_sum)
+                    metadata = self._build_metadata(field)
+
+                    ok, msg_id = await self._send_stats_chunked(
+                        ws, metadata, stats, msg_id_start=msg_id
+                    )
+                    if not ok:
+                        all_ok = False
+                    elif stats:
+                        end_sum = stats[-1]['sum']
+                        delta = round(end_sum - base_sum, 3)
+                        logger.info(
+                            f"  Stats updated: {sid} +{delta:.3f} kWh "
+                            f"({len(stats)} hourly entries, running total: {end_sum:.3f} kWh)"
+                        )
+
+        except Exception as e:
+            logger.error(f"Error connecting to WS for statistics import: {e}")
+            return False
+
+        return all_ok
