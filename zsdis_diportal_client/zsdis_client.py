@@ -488,12 +488,40 @@ class ZSDISClient:
                     logger.error("DP discovery: no delivery points returned")
                     return None, None, bp_role
 
-                dp_id: Optional[str] = None
-                for point in points:
-                    if point.get('deliveryPointId'):
-                        dp_id = str(point['deliveryPointId'])
-                        break
+                valid_points = [p for p in points if p.get('deliveryPointId')]
+                if not valid_points:
+                    logger.error("DP discovery: deliveryPointId not found in response")
+                    return None, None, bp_role
 
+                if len(valid_points) > 1:
+                    logger.info(
+                        f"Multiple delivery points discovered ({len(valid_points)}):"
+                    )
+                    label_keys = (
+                        'eic',
+                        'eicCode',
+                        'name',
+                        'description',
+                        'address',
+                        'deliveryPointAddress',
+                        'city',
+                        'street',
+                    )
+                    for idx, point in enumerate(valid_points, start=1):
+                        pid = str(point['deliveryPointId'])
+                        extras = [
+                            f"{k}={point[k]}"
+                            for k in label_keys
+                            if point.get(k)
+                        ]
+                        suffix = f" ({', '.join(extras)})" if extras else ""
+                        logger.info(f"  [{idx}] deliveryPointId={pid}{suffix}")
+                    logger.info(
+                        "Selecting the first delivery point by default. "
+                        "To monitor a different one, set 'delivery_point_id' in Configuration."
+                    )
+
+                dp_id = str(valid_points[0]['deliveryPointId'])
                 if bp_id and dp_id:
                     self.set_ids(bp_id, dp_id, bp_role)
                     logger.info(

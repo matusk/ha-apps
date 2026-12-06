@@ -39,7 +39,7 @@ Fetches daily 15-minute electricity consumption from [ZSDIS diportal.sk](https:/
 | `portal_username` | *(blank)* | `diportal.sk` username / email |
 | `portal_password` | *(blank)* | `diportal.sk` password (masked in UI) |
 | `cookie_string` | *(blank)* | Manual `Cookie:` header fallback (masked in UI) |
-| `delivery_point_id` | *(blank)* | Optional EIC (`24Z...`) if auto-discovery fails |
+| `delivery_point_id` | *(blank)* | Optional EIC / ID (`24Z...`) to select a specific meter (multi-meter accounts log all discovered IDs on startup) |
 | `business_partner_id` | *(blank)* | Optional partner ID (`51000...`) if auto-discovery fails |
 | `hdo_primary` | *(blank)* | Primary HDO code from your ZSDIS contract (e.g. `259`) |
 | `hdo_water_heater` | *(blank)* | Optional boiler/water heater HDO code (e.g. `246`) |
@@ -95,6 +95,19 @@ This app publishes **external statistics** directly into the Home Assistant Reco
 
 - **Missing Energy Dashboard statistics after upgrading from 0.0.x:** Version `0.1.0` migrated from `sensor.zsdis_yesterday_*` recorder statistics to clean external statistics (`zsdis_diportal:consumption_*`). Update your Energy Dashboard Grid Consumption sources to select `zsdis_diportal:consumption_vt` and `zsdis_diportal:consumption_nt` (or `zsdis_diportal:consumption_total`), and optionally run with `force_reimport: true` once to backfill clean history.
 - **Automatic recovery & alerts:** If startup authentication fails (e.g. network not ready after a power outage), the app retries automatically with exponential backoff (`1m → 5m → 15m → 60m`) and raises a Home Assistant persistent notification until resolved. Days with fewer than 92 intervals are automatically re-checked on the next run (within 7 days), and HDO schedules fall back to `/data/hdo_cache.json` if `www.zsdis.sk` is temporarily unavailable.
+- **Manual on-demand sync (`zsdis_diportal_sync` event):** Instead of waiting for the daily schedule or restarting the app, fire the `zsdis_diportal_sync` event from **Developer Tools → Events** or via a Home Assistant script/automation:
+
+```yaml
+script:
+  zsdis_sync_now:
+    alias: "Sync ZSDIS Now"
+    sequence:
+      - event: zsdis_diportal_sync
+```
+
+  Then call `script.zsdis_sync_now` from any dashboard button's `tap_action`.
+
+- **Roadmap:** Planned features and future ideas are tracked in [ROADMAP.md](./ROADMAP.md).
 - **Debugging API payloads:** Set `log_level: debug` in Configuration to temporarily store raw portal responses in `/data/raw/` (automatically pruned after 7 days).
 
 ## Privacy & Security

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import sys
 from datetime import date, time
 from pathlib import Path
@@ -151,3 +152,43 @@ async def test_get_twocaptcha_balance_success_and_missing_key():
     err_resp.json = AsyncMock(return_value={"errorId": 1, "errorCode": "ERROR_KEY_DOES_NOT_EXIST"})
     mock_session.post = MagicMock(return_value=err_resp)
     assert await client.get_twocaptcha_balance() is None
+
+
+@pytest.mark.asyncio
+async def test_auto_discover_logs_multiple_delivery_points(caplog):
+    client = ZSDISClient()
+    bp_resp = MagicMock()
+    bp_resp.status = 200
+    bp_resp.__aenter__ = AsyncMock(return_value=bp_resp)
+    bp_resp.__aexit__ = AsyncMock(return_value=False)
+    bp_resp.json = AsyncMock(
+        return_value={"data": [{"businessPartnerId": "51000123", "businessRoleIds": ["KZ"]}]}
+    )
+
+    dp_resp = MagicMock()
+    dp_resp.status = 200
+    dp_resp.__aenter__ = AsyncMock(return_value=dp_resp)
+    dp_resp.__aexit__ = AsyncMock(return_value=False)
+    dp_resp.json = AsyncMock(
+        return_value={
+            "data": [
+                {"deliveryPointId": "24ZDP001", "address": "Hlavna 1"},
+                {"deliveryPointId": "24ZDP002", "address": "Chata 42"},
+            ]
+        }
+    )
+
+    mock_session = MagicMock()
+    mock_session.closed = False
+    mock_session.get = MagicMock(return_value=bp_resp)
+    mock_session.post = MagicMock(return_value=dp_resp)
+    client._session = mock_session
+
+    with caplog.at_level(logging.INFO):
+        bp_id, dp_id, role = await client.auto_discover_ids()
+
+    assert (bp_id, dp_id, role) == ("51000123", "24ZDP001", "KZ")
+    assert "Multiple delivery points discovered (2)" in caplog.text
+    assert "24ZDP001" in caplog.text
+    assert "24ZDP002" in caplog.text
+    assert "Chata 42" in caplog.text
