@@ -687,6 +687,37 @@ def _register_signal_handlers(stop_event: asyncio.Event) -> None:
             pass
 
 
+async def resolve_portal_ids(client: ZSDISClient, config: dict) -> bool:
+    """
+    Resolve portal IDs via auto-discovery (to obtain businessRoleId and defaults)
+    and apply any non-empty delivery_point_id / business_partner_id config overrides.
+    """
+    cfg_dp = str(config.get('delivery_point_id', '') or '').strip()
+    cfg_bp = str(config.get('business_partner_id', '') or '').strip()
+
+    logger.info("Running portal ID auto-discovery...")
+    discovered_bp, discovered_dp, discovered_role = await client.auto_discover_ids()
+
+    final_bp = cfg_bp or discovered_bp or ''
+    final_dp = cfg_dp or discovered_dp or ''
+    final_role = discovered_role or 'KZ'
+
+    if not final_bp or not final_dp:
+        logger.error(
+            "Auto-discovery failed and delivery_point_id / business_partner_id are not both "
+            "configured. Leave both empty for auto-discovery or provide valid portal IDs."
+        )
+        return False
+
+    client.set_ids(final_bp, final_dp, final_role)
+    if cfg_bp or cfg_dp:
+        logger.info(
+            f"Using configured ID override: businessPartnerId={final_bp}, "
+            f"deliveryPointId={final_dp}, businessRoleId={final_role}"
+        )
+    return True
+
+
 async def main() -> None:
     logger.info("=" * 60)
     logger.info("ZSDIS Diportal Client starting...")
@@ -740,21 +771,9 @@ async def main() -> None:
         logger.info("Authenticated!")
         await update_twocaptcha_balance(client, ha, state)
 
-        # ── Auto-Discover IDs ──
-        dp_id = config.get('delivery_point_id', '')
-        bp_id = config.get('business_partner_id', '')
-
-        if not dp_id or not bp_id:
-            logger.info("IDs not provided in config — attempting auto-discovery...")
-            discovered_bp, discovered_dp, _ = await client.auto_discover_ids()
-            if not discovered_bp or not discovered_dp:
-                logger.error(
-                    "Auto-discovery failed. Please provide delivery_point_id and "
-                    "business_partner_id manually in the Add-on configuration."
-                )
-                sys.exit(1)
-        else:
-            client.set_ids(bp_id, dp_id)
+        # ── Discover / Resolve IDs ──
+        if not await resolve_portal_ids(client, config):
+            sys.exit(1)
 
         # ── HDO status & Tariff sensors ──
         _, nt_intervals = await update_tariff_sensors(ha, parser, config)

@@ -192,3 +192,29 @@ async def test_auto_discover_logs_multiple_delivery_points(caplog):
     assert "24ZDP001" in caplog.text
     assert "24ZDP002" in caplog.text
     assert "Chata 42" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_fetch_day_http_400_logs_actionable_hint(caplog):
+    client = ZSDISClient(
+        cookie_string="JSESSIONID=test",
+        business_partner_id="51000123",
+        delivery_point_id="24ZDP001",
+    )
+
+    resp = MagicMock()
+    resp.status = 400
+    resp.__aenter__ = AsyncMock(return_value=resp)
+    resp.__aexit__ = AsyncMock(return_value=False)
+
+    mock_session = MagicMock()
+    mock_session.closed = False
+    mock_session.post = MagicMock(return_value=resp)
+    client._session = mock_session
+
+    with caplog.at_level(logging.ERROR):
+        result = await client.fetch_day(date(2026, 12, 8), skip_session_check=True)
+
+    assert result == {}
+    assert "HTTP 400" in caplog.text
+    assert "auto-discovery" in caplog.text

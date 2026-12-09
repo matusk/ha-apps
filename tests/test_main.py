@@ -161,3 +161,64 @@ async def test_sleep_until_next_run_wakes_on_manual_sync_event():
 
     assert should_run is True
     assert wake_event.is_set() is True
+
+
+@pytest.mark.asyncio
+async def test_resolve_portal_ids_auto_discovery_only():
+    client = MagicMock()
+    client.auto_discover_ids = AsyncMock(return_value=("51000123", "24ZDP001", "OD"))
+    client.set_ids = MagicMock()
+
+    ok = await main.resolve_portal_ids(client, {})
+
+    assert ok is True
+    client.auto_discover_ids.assert_awaited_once()
+    client.set_ids.assert_called_once_with("51000123", "24ZDP001", "OD")
+
+
+@pytest.mark.asyncio
+async def test_resolve_portal_ids_dp_override_preserves_bp_and_role():
+    client = MagicMock()
+    client.auto_discover_ids = AsyncMock(return_value=("51000123", "24ZDP001", "OD"))
+    client.set_ids = MagicMock()
+
+    ok = await main.resolve_portal_ids(client, {"delivery_point_id": "24ZDP002"})
+
+    assert ok is True
+    client.auto_discover_ids.assert_awaited_once()
+    client.set_ids.assert_called_once_with("51000123", "24ZDP002", "OD")
+
+
+@pytest.mark.asyncio
+async def test_resolve_portal_ids_both_configured_preserves_discovered_role():
+    client = MagicMock()
+    client.auto_discover_ids = AsyncMock(return_value=("51000123", "24ZDP001", "OD"))
+    client.set_ids = MagicMock()
+
+    ok = await main.resolve_portal_ids(
+        client,
+        {"business_partner_id": "51009999", "delivery_point_id": "24ZDP999"},
+    )
+
+    assert ok is True
+    client.auto_discover_ids.assert_awaited_once()
+    client.set_ids.assert_called_once_with("51009999", "24ZDP999", "OD")
+
+
+@pytest.mark.asyncio
+async def test_resolve_portal_ids_fallback_when_discovery_fails():
+    client = MagicMock()
+    client.auto_discover_ids = AsyncMock(return_value=(None, None, "KZ"))
+    client.set_ids = MagicMock()
+
+    ok_full = await main.resolve_portal_ids(
+        client,
+        {"business_partner_id": "51009999", "delivery_point_id": "24ZDP999"},
+    )
+    assert ok_full is True
+    client.set_ids.assert_called_once_with("51009999", "24ZDP999", "KZ")
+
+    client.set_ids.reset_mock()
+    ok_partial = await main.resolve_portal_ids(client, {"delivery_point_id": "24ZDP999"})
+    assert ok_partial is False
+    client.set_ids.assert_not_called()
