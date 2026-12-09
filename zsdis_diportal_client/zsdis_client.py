@@ -619,6 +619,15 @@ class ZSDISClient:
                             continue
                         return {}
 
+                    if resp.status == 400:
+                        logger.error(
+                            f"Failed to fetch data for {date_str}: HTTP 400. "
+                            "Check that delivery_point_id and business_partner_id are left empty "
+                            "for auto-discovery (or match the internal portal IDs) and that "
+                            "15-minute IMS interval data is enabled for this delivery point."
+                        )
+                        return {}
+
                     logger.error(f"Failed to fetch data for {date_str}: HTTP {resp.status}")
                     return {}
         except Exception as e:
