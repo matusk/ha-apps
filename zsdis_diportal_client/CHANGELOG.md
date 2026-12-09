@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.2] - 2026-12-09
+
+### Fixed
+- **Portal ID resolution & `businessRoleId` preservation** — always runs `auto_discover_ids()` on startup so the account's actual `businessRoleId` is resolved even when `delivery_point_id` and/or `business_partner_id` are manually configured; configured values act as overrides (fixing single-field `delivery_point_id` overrides for multi-meter accounts while keeping a manual fallback if discovery fails).
+- **Actionable `HTTP 400` diagnostic hint** — `fetch_day()` now logs a clear troubleshooting hint on `HTTP 400` advising users to leave `delivery_point_id` and `business_partner_id` empty for auto-discovery and verify 15-minute IMS data availability.
+
 ## [0.4.1] - 2026-12-06
 
 ### Documentation
