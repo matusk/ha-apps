@@ -60,12 +60,17 @@ def _atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
 
 
 def compute_credentials_hash(username: str, password: str) -> str:
-    """Return a SHA-256 hash of portal credentials, or empty string if incomplete."""
+    """Return a PBKDF2-HMAC-SHA256 fingerprint of portal credentials, or empty string if incomplete."""
     u = (username or "").strip()
     p = (password or "").strip()
     if not u or not p:
         return ""
-    return hashlib.sha256(f"{u}\0{p}".encode()).hexdigest()
+    return hashlib.pbkdf2_hmac(
+        'sha256',
+        f"{u}\0{p}".encode(),
+        b'zsdis-diportal-credentials-v1',
+        200_000,
+    ).hex()
 
 
 class ZSDISClient:
