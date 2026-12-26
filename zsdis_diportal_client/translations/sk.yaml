@@ -29,6 +29,15 @@ configuration:
   tariff_low_rate:
     name: "Nízka tarifa (€/kWh)"
     description: "Cena nízkej tarify (NT) v €/kWh."
+  tariff_history:
+    name: "Historické tarify (cenníky)"
+    description: "Voliteľné cenové obdobia vo formáte 'RRRR-MM-DD:VT:NT' (napr. '2025-01-01:0.18:0.12'). Ak je prázdne, použije sa tariff_high_rate/tariff_low_rate."
+  recalculate_costs:
+    name: "Prepočítať náklady offline"
+    description: "Ak je zapnuté, lokálne prepočíta štatistiky zsdis_diportal:cost_* z už uložených kWh dát v HA bez pripájania na diportal.sk (automaticky sa prepne späť na false)."
+  twocaptcha_low_balance_threshold:
+    name: "Upozornenie na nízky zostatok 2Captcha (USD)"
+    description: "Odoslať trvalú notifikáciu v Home Assistante, keď zostatok na 2Captcha klesne pod túto sumu v USD (0 = vypnuté)."
   update_hour:
     name: "Hodina aktualizácie"
     description: "Voliteľná hodina dňa (0-23, bratislavský čas), kedy sa stiahnu dáta za predošlý deň. Ponechajte prázdne pre náhodnú hodinu medzi 04:00 a 12:00."

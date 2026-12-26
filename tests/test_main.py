@@ -1,7 +1,7 @@
 import asyncio
 import json
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
@@ -222,3 +222,362 @@ async def test_resolve_portal_ids_fallback_when_discovery_fails():
     ok_partial = await main.resolve_portal_ids(client, {"delivery_point_id": "24ZDP999"})
     assert ok_partial is False
     client.set_ids.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_authenticate_with_backoff_stops_immediately_on_rejected_credentials(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "STATE_FILE", tmp_path / "state.json")
+    state = {}
+
+    client = MagicMock()
+    client.ensure_authenticated = AsyncMock(return_value=False)
+    client.credentials_rejected = True
+    client.credentials_hash = "deadbeef"
+    ha = MagicMock()
+    ha.send_persistent_notification = AsyncMock(return_value=True)
+    ha.dismiss_persistent_notification = AsyncMock(return_value=True)
+    stop_event = asyncio.Event()
+    stop_event.set()
+
+    ok = await main.authenticate_with_backoff(client, ha, stop_event, state=state)
+
+    assert ok is False
+    assert client.ensure_authenticated.call_count == 1
+    assert state["failed_credentials_hash"] == "deadbeef"
+    ha.send_persistent_notification.assert_awaited_once()
+    assert "Invalid Portal Credentials" in ha.send_persistent_notification.call_args.kwargs["title"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_publish_day_returns_false_when_stats_import_fails():
+    client = MagicMock()
+    client.fetch_day = AsyncMock(
+        return_value={
+            "date": "2026-12-23",
+            "total_kwh": 10.0,
+            "vt_kwh": 2.0,
+            "nt_kwh": 8.0,
+            "interval_count": 96,
+            "is_complete": True,
+            "intervals": [],
+        }
+    )
+    client.fetch_monthly_consumption = AsyncMock(return_value=[])
+    ha = MagicMock()
+    ha.import_day_statistics = AsyncMock(return_value=False)
+    ha.publish_energy_sensors = AsyncMock(return_value=True)
+    ha.get_current_month_consumption = AsyncMock(return_value=None)
+
+    ok, day_data = await main.fetch_and_publish_day(
+        client,
+        ha,
+        date(2026, 12, 23),
+        {"tariff_high_rate": 0.18, "tariff_low_rate": 0.12},
+        [],
+    )
+    assert ok is False
+    assert day_data is not None
+
+
+@pytest.mark.asyncio
+async def test_sync_missing_days_atomic_batch_and_mid_range_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "STATE_FILE", tmp_path / "state.json")
+    cfg = {"hdo_primary": "259", "tariff_high_rate": 0.18, "tariff_low_rate": 0.12}
+    parser = MagicMock()
+    parser.get_intervals_for_date = MagicMock(return_value=[])
+
+    day1 = {
+        "date": "2026-12-21",
+        "total_kwh": 20.0,
+        "vt_kwh": 4.0,
+        "nt_kwh": 16.0,
+        "interval_count": 96,
+        "is_complete": True,
+        "intervals": [],
+    }
+    day2 = {
+        "date": "2026-12-22",
+        "total_kwh": 25.0,
+        "vt_kwh": 5.0,
+        "nt_kwh": 20.0,
+        "interval_count": 96,
+        "is_complete": True,
+        "intervals": [],
+    }
+
+    # Mid-range failure must NOT mutate incomplete_dates or import partial stats
+    state_fail = {"last_imported_date": "2026-12-21", "incomplete_dates": ["2026-12-21"]}
+    client_fail = MagicMock()
+    client_fail.fetch_day = AsyncMock(side_effect=[day1, {}])
+    ha_fail = MagicMock()
+    ha_fail.import_historical_statistics = AsyncMock(return_value=True)
+
+    ok_fail = await main.sync_missing_days(
+        client_fail, ha_fail, parser, date(2026, 12, 21), date(2026, 12, 22), cfg, state_fail, []
+    )
+    assert ok_fail is False
+    ha_fail.import_historical_statistics.assert_not_awaited()
+    assert state_fail["incomplete_dates"] == ["2026-12-21"]
+
+    # Full success imports both days in one batch and publishes sensors once for newest day
+    state_ok = {"last_imported_date": "2026-12-21", "incomplete_dates": ["2026-12-21"]}
+    client_ok = MagicMock()
+    client_ok.fetch_day = AsyncMock(side_effect=[day1, day2])
+    client_ok.fetch_monthly_consumption = AsyncMock(
+        return_value=[{"billedConsumption": 831.0, "billingPeriod": "2026-11"}]
+    )
+    ha_ok = MagicMock()
+    ha_ok.import_historical_statistics = AsyncMock(return_value=True)
+    ha_ok.get_current_month_consumption = AsyncMock(return_value=650.5)
+    ha_ok.publish_energy_sensors = AsyncMock(return_value=True)
+
+    ok = await main.sync_missing_days(
+        client_ok, ha_ok, parser, date(2026, 12, 21), date(2026, 12, 22), cfg, state_ok, []
+    )
+    assert ok is True
+    ha_ok.import_historical_statistics.assert_awaited_once()
+    assert len(ha_ok.import_historical_statistics.call_args.args[0]) == 2
+    ha_ok.publish_energy_sensors.assert_awaited_once()
+    assert ha_ok.publish_energy_sensors.call_args.kwargs["date_str"] == "2026-12-22"
+    assert ha_ok.publish_energy_sensors.call_args.kwargs["current_month_kwh"] == 650.5
+    assert state_ok["incomplete_dates"] == []
+    assert state_ok["last_imported_date"] == "2026-12-22"
+
+
+@pytest.mark.asyncio
+async def test_update_twocaptcha_balance_custom_threshold(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "STATE_FILE", tmp_path / "state.json")
+    state = {}
+    client = MagicMock()
+    client.get_twocaptcha_balance = AsyncMock(return_value=1.20)
+    ha = MagicMock()
+    ha.publish_twocaptcha_balance = AsyncMock(return_value=True)
+    ha.send_persistent_notification = AsyncMock(return_value=True)
+    ha.dismiss_persistent_notification = AsyncMock(return_value=True)
+
+    await main.update_twocaptcha_balance(client, ha, state, low_balance_threshold=2.0)
+    ha.send_persistent_notification.assert_awaited_once()
+
+    # Threshold 0 disables low-balance notifications
+    ha.send_persistent_notification.reset_mock()
+    await main.update_twocaptcha_balance(client, ha, state, low_balance_threshold=0.0)
+    ha.send_persistent_notification.assert_not_awaited()
+    ha.dismiss_persistent_notification.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_run_historical_import_stops_cleanly_on_stop_event(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "STATE_FILE", tmp_path / "state.json")
+    state = {"last_imported_date": None, "historical_complete": False}
+    stop_event = asyncio.Event()
+    stop_event.set()
+
+    client = MagicMock()
+    client.fetch_range = AsyncMock(return_value=[])
+    ha = MagicMock()
+
+    await main.run_historical_import(
+        client,
+        ha,
+        {"historical_start_date": "2026-12-01", "tariff_high_rate": 0.18, "tariff_low_rate": 0.12},
+        state,
+        [],
+        stop_event=stop_event,
+    )
+    client.fetch_range.assert_not_awaited()
+    assert state["historical_complete"] is False
+
+
+def test_extract_monthly_info_variants():
+    assert main._extract_monthly_info([]) == (None, {})
+    kwh, meta = main._extract_monthly_info([
+        {
+            "billedConsumption": 831.5,
+            "year": 2026,
+            "month": 11,
+            "dateFrom": "2026-11-01",
+            "dateTo": "2026-11-30",
+        }
+    ])
+    assert kwh == 831.5
+    assert meta["billing_period"] == "2026-11"
+    assert meta["period_from"] == "2026-11-01"
+    assert meta["period_to"] == "2026-11-30"
+
+
+@pytest.mark.asyncio
+async def test_resolve_portal_ids_with_backoff_retries_and_succeeds():
+    client = MagicMock()
+    client.auto_discover_ids = AsyncMock(
+        side_effect=[(None, None, "KZ"), ("51000123", "24ZDP001", "KZ")]
+    )
+    client.set_ids = MagicMock()
+    stop_event = asyncio.Event()
+
+    with patch("main._sleep_interruptible", new=AsyncMock(return_value=False)) as sleep_mock:
+        ok = await main.resolve_portal_ids_with_backoff(
+            client, {}, stop_event, delays=(5, 10)
+        )
+    assert ok is True
+    assert sleep_mock.await_count == 1
+    client.set_ids.assert_called_once_with("51000123", "24ZDP001", "KZ")
+
+
+@pytest.mark.asyncio
+async def test_tariff_and_sensor_watchdog_recovers_after_ha_restart_and_publishes_price():
+    stop_event = asyncio.Event()
+    ha = MagicMock()
+    ha.entity_exists = AsyncMock(return_value=False)
+    ha.publish_energy_sensors = AsyncMock(return_value=True)
+    ha.publish_twocaptcha_balance = AsyncMock(return_value=True)
+    ha.publish_tariff_sensors = AsyncMock(return_value=True)
+
+    parser = MagicMock()
+    parser.get_status_from_cache = MagicMock(
+        return_value={
+            "primary_tariff": "low",
+            "next_switch": "21:30",
+            "hdo_primary_active": True,
+        }
+    )
+
+    state = {
+        "last_day_data": {
+            "date": "2026-12-25",
+            "total_kwh": 32.0,
+            "vt_kwh": 4.0,
+            "nt_kwh": 28.0,
+            "cost": 4.08,
+            "tariff_high_rate": 0.18,
+            "tariff_low_rate": 0.12,
+            "monthly_kwh": 831.0,
+            "monthly_meta": {"billing_period": "2026-11"},
+            "current_month_kwh": 750.0,
+            "current_month_label": "2026-12",
+        },
+        "last_twocaptcha_balance": 2.49,
+    }
+    config = {
+        "hdo_primary": "259",
+        "tariff_high_rate": 0.18,
+        "tariff_low_rate": 0.12,
+        "tariff_history": [],
+    }
+
+    sleep_calls = 0
+
+    async def one_iteration_sleep(_seconds, _stop):
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls == 1:
+            return False
+        stop_event.set()
+        return True
+
+    with patch("main._sleep_interruptible", side_effect=one_iteration_sleep):
+        await main.tariff_and_sensor_watchdog(
+            ha, parser, config, state, stop_event, interval_seconds=0.01
+        )
+
+    ha.publish_energy_sensors.assert_awaited_once()
+    assert ha.publish_energy_sensors.call_args.kwargs["current_month_kwh"] == 750.0
+    assert ha.publish_energy_sensors.call_args.kwargs["monthly_meta"] == {"billing_period": "2026-11"}
+    ha.publish_twocaptcha_balance.assert_awaited_once_with(2.49)
+    ha.publish_tariff_sensors.assert_awaited_once()
+    assert ha.publish_tariff_sensors.call_args.kwargs["tariff_low_rate"] == 0.12
+
+
+@pytest.mark.asyncio
+async def test_recalculate_costs_watcher_runs_on_event():
+    ha = MagicMock()
+    ha.recalculate_cost_statistics = AsyncMock(return_value=True)
+    recalc_event = asyncio.Event()
+    stop_event = asyncio.Event()
+
+    async def trigger_and_stop():
+        await asyncio.sleep(0.02)
+        recalc_event.set()
+        await asyncio.sleep(0.05)
+        stop_event.set()
+
+    config = {
+        "tariff_high_rate": 0.18,
+        "tariff_low_rate": 0.12,
+        "tariff_history": ["2025-01-01:0.20:0.14"],
+    }
+    t = asyncio.create_task(trigger_and_stop())
+    await asyncio.wait_for(
+        main.recalculate_costs_watcher(ha, config, recalc_event, stop_event),
+        timeout=2.0,
+    )
+    await t
+
+    ha.recalculate_cost_statistics.assert_awaited_once()
+    kwargs = ha.recalculate_cost_statistics.call_args.kwargs
+    assert kwargs["tariff_history"] == [(date(2025, 1, 1), 0.20, 0.14)]
+
+
+@pytest.mark.asyncio
+async def test_run_historical_import_completes_and_persists_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "STATE_FILE", tmp_path / "state.json")
+    tz = ZoneInfo("Europe/Bratislava")
+    state = {"last_imported_date": None, "historical_complete": False}
+    config = {
+        "historical_start_date": "2026-12-23",
+        "tariff_high_rate": 0.18,
+        "tariff_low_rate": 0.12,
+        "tariff_history": [],
+    }
+    client = MagicMock()
+    client.fetch_range = AsyncMock(
+        return_value=[
+            {"date": "2026-12-23", "total_kwh": 30.0, "vt_kwh": 5.0, "nt_kwh": 25.0},
+            {"date": "2026-12-24", "total_kwh": 32.0, "vt_kwh": 4.0, "nt_kwh": 28.0},
+        ]
+    )
+    ha = MagicMock()
+    ha.import_historical_statistics = AsyncMock(return_value=True)
+
+    with patch("main._now_local", return_value=datetime(2026, 12, 25, 10, 0, tzinfo=tz)):
+        await main.run_historical_import(client, ha, config, state, [])
+
+    assert state["historical_complete"] is True
+    assert state["last_imported_date"] == "2026-12-24"
+    ha.import_historical_statistics.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_update_tariff_sensors_uses_tariff_history_for_current_price():
+    tz = ZoneInfo("Europe/Bratislava")
+    ha = MagicMock()
+    ha.sync_schedule_helper = AsyncMock(
+        side_effect=["schedule.zsdis_nt_schedule", "schedule.zsdis_water_heater_schedule"]
+    )
+    ha.get_schedule_intervals = AsyncMock(return_value=[(time(0, 30), time(8, 30))])
+    ha.publish_tariff_sensors = AsyncMock(return_value=True)
+
+    parser = MagicMock()
+    parser.get_current_status = AsyncMock(
+        return_value={
+            "primary_tariff": "low",
+            "next_switch": "08:30",
+            "hdo_primary_active": True,
+            "schedule_source": "web",
+        }
+    )
+    parser.get_cached_intervals = MagicMock(return_value=[(time(0, 30), time(8, 30))])
+
+    config = {
+        "hdo_primary": "259",
+        "hdo_water_heater": "246",
+        "tariff_high_rate": 0.18,
+        "tariff_low_rate": 0.12,
+        "tariff_history": ["2027-01-01:0.22:0.15"],
+    }
+    with patch("main._now_local", return_value=datetime(2027, 1, 5, 10, 0, tzinfo=tz)):
+        _status, sot = await main.update_tariff_sensors(ha, parser, config)
+
+    assert sot == [(time(0, 30), time(8, 30))]
+    ha.publish_tariff_sensors.assert_awaited_once()
+    assert ha.publish_tariff_sensors.call_args.kwargs["tariff_high_rate"] == 0.22
+    assert ha.publish_tariff_sensors.call_args.kwargs["tariff_low_rate"] == 0.15

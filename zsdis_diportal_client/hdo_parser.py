@@ -12,7 +12,6 @@ import os
 import re
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aiohttp
@@ -22,6 +21,40 @@ logger = logging.getLogger(__name__)
 HDO_PAGE_URL = 'https://www.zsdis.sk/Uvod/Online-sluzby/Casy-prepinania-nizkej-a-vysokej-tarify'
 HDO_PAGE_URL_ALT = 'https://www.zsdis.sk/sk/distribucna-siet/hdo'
 HDO_CACHE_FILE = Path(os.environ.get('HDO_CACHE_FILE', '/data/hdo_cache.json'))
+HDO_HISTORY_RETENTION_DAYS = 30
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text to *path* via a temporary sibling file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.tmp")
+    tmp_path.write_text(text, encoding='utf-8')
+    os.replace(tmp_path, path)
+
+
+def _parse_serialized_schedules(
+    schedules_raw: object,
+) -> dict[str, list[tuple[time, time]]]:
+    """Parse a serialized {code: [['HH:MM', 'HH:MM'], ...]} mapping."""
+    if not isinstance(schedules_raw, dict):
+        return {}
+    parsed: dict[str, list[tuple[time, time]]] = {}
+    for code, pairs in schedules_raw.items():
+        if not isinstance(pairs, list):
+            continue
+        intervals: list[tuple[time, time]] = []
+        for pair in pairs:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                continue
+            try:
+                start = datetime.strptime(pair[0], '%H:%M').time()
+                end = datetime.strptime(pair[1], '%H:%M').time()
+                intervals.append((start, end))
+            except (ValueError, TypeError):
+                continue
+        if intervals:
+            parsed[str(code)] = intervals
+    return parsed
 
 
 def get_slovak_tz():
@@ -44,15 +77,16 @@ class HDOParser:
         self,
         primary_code: str = '',
         water_heater_code: str = '',
-        cache_file: Optional[Path] = None,
+        cache_file: Path | None = None,
     ):
         self.primary_code = str(primary_code or '').strip()
         self.water_heater_code = str(water_heater_code or '').strip()
         self.cache_file = cache_file or HDO_CACHE_FILE
-        self._schedule_cache: Optional[dict[str, list[tuple[time, time]]]] = None
-        self._cache_date: Optional[date] = None
+        self._schedule_cache: dict[str, list[tuple[time, time]]] | None = None
+        self._by_date_cache: dict[str, dict[str, list[tuple[time, time]]]] = {}
+        self._cache_date: date | None = None
         self._schedule_source: str = 'unavailable'
-        self._session: Optional[aiohttp.ClientSession] = None
+        self._session: aiohttp.ClientSession | None = None
         logger.info(
             f"HDO Parser: primary={self.primary_code or '(none)'}, "
             f"water_heater={self.water_heater_code or '(none)'}"
@@ -83,65 +117,112 @@ class HDOParser:
             return []
         return list(self._schedule_cache.get(code, []))
 
-    def _load_disk_cache(self) -> dict[str, list[tuple[time, time]]]:
-        """Load persisted HDO schedules from disk cache if valid."""
+    def get_intervals_for_date(
+        self,
+        code: str,
+        target_date: date,
+    ) -> list[tuple[time, time]]:
+        """
+        Return the HDO schedule recorded for *target_date* if present in disk history,
+        falling back to the current cached intervals.
+        """
+        if not code:
+            return []
+        if not self._by_date_cache:
+            _, self._by_date_cache = self._load_disk_cache_full()
+        day_schedules = self._by_date_cache.get(str(target_date), {})
+        if day_schedules.get(code):
+            return list(day_schedules[code])
+        return self.get_cached_intervals(code)
+
+    def _load_disk_cache_full(
+        self,
+    ) -> tuple[
+        dict[str, list[tuple[time, time]]],
+        dict[str, dict[str, list[tuple[time, time]]]],
+    ]:
+        """Load persisted latest schedules and per-date schedule snapshots from disk."""
         if not self.cache_file or not self.cache_file.exists():
-            return {}
+            return {}, {}
         try:
             raw = json.loads(self.cache_file.read_text(encoding='utf-8'))
-            schedules_raw = raw.get('schedules', {})
-            if not isinstance(schedules_raw, dict):
-                return {}
-            parsed: dict[str, list[tuple[time, time]]] = {}
-            for code, pairs in schedules_raw.items():
-                if not isinstance(pairs, list):
-                    continue
-                intervals: list[tuple[time, time]] = []
-                for pair in pairs:
-                    if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                        continue
-                    try:
-                        start = datetime.strptime(pair[0], '%H:%M').time()
-                        end = datetime.strptime(pair[1], '%H:%M').time()
-                        intervals.append((start, end))
-                    except (ValueError, TypeError):
-                        continue
-                if intervals:
-                    parsed[str(code)] = intervals
-            return parsed
+            latest = _parse_serialized_schedules(raw.get('schedules', {}))
+            by_date_raw = raw.get('by_date', {})
+            by_date: dict[str, dict[str, list[tuple[time, time]]]] = {}
+            if isinstance(by_date_raw, dict):
+                for date_key, sched_map in by_date_raw.items():
+                    parsed_day = _parse_serialized_schedules(sched_map)
+                    if parsed_day:
+                        by_date[str(date_key)] = parsed_day
+            return latest, by_date
         except Exception as e:
             logger.warning(f"Failed to read HDO disk cache ({self.cache_file}): {e}")
-            return {}
+            return {}, {}
 
-    def _save_disk_cache(self, schedules: dict[str, list[tuple[time, time]]]) -> None:
-        """Persist non-empty HDO schedules to disk, merging with existing entries."""
+    def _load_disk_cache(self) -> dict[str, list[tuple[time, time]]]:
+        """Load persisted HDO schedules from disk cache if valid."""
+        latest, by_date = self._load_disk_cache_full()
+        if by_date:
+            self._by_date_cache = by_date
+        return latest
+
+    def _save_disk_cache(
+        self,
+        schedules: dict[str, list[tuple[time, time]]],
+        cache_date: date | None = None,
+    ) -> None:
+        """Persist non-empty HDO schedules atomically to disk, including per-date history."""
         if not self.cache_file:
             return
         non_empty = {code: ivs for code, ivs in schedules.items() if code and ivs}
         if not non_empty:
             return
         try:
-            merged = self._load_disk_cache()
-            merged.update(non_empty)
-            serialized = {
-                code: [[s.strftime('%H:%M'), e.strftime('%H:%M')] for s, e in ivs]
-                for code, ivs in merged.items()
-            }
-            self.cache_file.parent.mkdir(parents=True, exist_ok=True)
-            self.cache_file.write_text(
+            merged_latest, by_date = self._load_disk_cache_full()
+            merged_latest.update(non_empty)
+
+            snap_date = cache_date or _now_slovak().date()
+            day_entry = dict(by_date.get(str(snap_date), {}))
+            day_entry.update(non_empty)
+            by_date[str(snap_date)] = day_entry
+
+            cutoff = snap_date - timedelta(days=HDO_HISTORY_RETENTION_DAYS)
+            pruned_by_date: dict[str, dict[str, list[tuple[time, time]]]] = {}
+            for date_key, sched_map in by_date.items():
+                try:
+                    if date.fromisoformat(date_key) >= cutoff:
+                        pruned_by_date[date_key] = sched_map
+                except ValueError:
+                    continue
+
+            self._by_date_cache = pruned_by_date
+
+            def _serialize_map(
+                m: dict[str, list[tuple[time, time]]]
+            ) -> dict[str, list[list[str]]]:
+                return {
+                    code: [[s.strftime('%H:%M'), e.strftime('%H:%M')] for s, e in ivs]
+                    for code, ivs in m.items()
+                }
+
+            _atomic_write_text(
+                self.cache_file,
                 json.dumps(
                     {
                         'saved_at': _now_slovak().isoformat(),
-                        'schedules': serialized,
+                        'schedules': _serialize_map(merged_latest),
+                        'by_date': {
+                            d_key: _serialize_map(s_map)
+                            for d_key, s_map in sorted(pruned_by_date.items())
+                        },
                     },
                     indent=2,
                 ),
-                encoding='utf-8',
             )
         except OSError as e:
             logger.warning(f"Failed to write HDO disk cache ({self.cache_file}): {e}")
 
-    async def _fetch_schedule_page(self) -> Optional[str]:
+    async def _fetch_schedule_page(self) -> str | None:
         """Fetch the ZSDIS HDO schedule page HTML over verified HTTPS."""
         headers = {
             'User-Agent': 'Mozilla/5.0 (compatible; HomeAssistant ZSDIS App)',
@@ -201,8 +282,8 @@ class HDOParser:
     def _is_tariff_active(
         self,
         intervals: list[tuple[time, time]],
-        check_time: Optional[datetime] = None,
-    ) -> tuple[bool, Optional[str]]:
+        check_time: datetime | None = None,
+    ) -> tuple[bool, str | None]:
         """
         Determine if NT (low tariff / HDO active) is currently active.
 
@@ -238,8 +319,8 @@ class HDOParser:
 
     def get_status_from_cache(
         self,
-        check_time: Optional[datetime] = None,
-        schedule_source: Optional[str] = None,
+        check_time: datetime | None = None,
+        schedule_source: str | None = None,
     ) -> dict:
         """
         Evaluate tariff status using cached intervals without making HTTP requests.
@@ -292,7 +373,7 @@ class HDOParser:
                 if self.water_heater_code and schedule_wh:
                     to_save[self.water_heater_code] = schedule_wh
                 if to_save:
-                    self._save_disk_cache(to_save)
+                    self._save_disk_cache(to_save, cache_date=today)
                 fetched_web_ok = True
 
             # Fallback to disk cache if web fetch failed or any configured code was empty

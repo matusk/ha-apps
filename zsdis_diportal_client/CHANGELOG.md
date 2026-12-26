@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.5.0] - 2026-12-26
+
+### Added
+- **Offline cost recalculation & historical tariff periods (`tariff_history`, `recalculate_costs`, `zsdis_diportal_recalculate_costs`)** — configure optional dated price periods (`YYYY-MM-DD:VT:NT`) and recalculate `zsdis_diportal:cost_*` statistics locally from existing HA Recorder consumption data without contacting `diportal.sk` or spending 2Captcha credit.
+- **Current electricity price sensor (`sensor.zsdis_current_price`)** — publishes the active electricity price in `EUR/kWh` (`tariff_low_rate` during NT, `tariff_high_rate` during VT), updated automatically across HDO switching boundaries by the watchdog.
+- **Current month-to-date consumption sensor (`sensor.zsdis_current_month_consumption`) & billing period attributes** — calculates live month-to-date consumption from HA Recorder external statistics and adds billing period metadata (`billing_period`, `period_from`, `period_to`) to `sensor.zsdis_monthly_consumption`.
+- **Configurable 2Captcha low-balance threshold (`twocaptcha_low_balance_threshold`)** — configure the USD threshold for `zsdis_diportal_twocaptcha_balance` notifications (default `$0.50`, `0` disables).
+- **Dynamic reCAPTCHA sitekey discovery** — checks the ZSDIS portal page for updated reCAPTCHA sitekeys with automatic fallback to the built-in key.
+- **Per-date HDO schedule history in `/data/hdo_cache.json`** — retains 30 days of dated HDO schedules so multi-day catch-ups apply the schedule that was active on each specific date.
+- **DevOps & CI hardening** — added `ruff` linting to CI and Docker base-image monitoring to `.github/dependabot.yml`.
+
+### Fixed
+- **2Captcha credential circuit breaker** — pauses automatic 2Captcha retries immediately when `diportal.sk` rejects `portal_username`/`portal_password` (HTTP 400/401/403), persisting the rejected credential hash so retries only resume after credentials are updated, preventing wasted 2Captcha credit.
+- **Atomic multi-day / incomplete-day catch-up (`sync_missing_days`) & `stat_ok` handling** — fetches all missing/incomplete days first and imports them in a single Recorder batch before advancing `last_imported_date` or clearing `incomplete_dates`, preventing missing Energy Dashboard days or cumulative-sum negative spikes on mid-range failures.
+- **Autumn DST fall-back (`fold=1`)** — correctly separates the repeated `02:00` local hour into two distinct UTC hours (`fold=0` and `fold=1`) instead of merging both into one bucket.
+- **Reliable HDO schedule reading via WebSocket `schedule/list`** — replaces fragile 25-hour Recorder history reconstruction in `get_schedule_intervals()` so HA restarts never corrupt VT/NT split windows.
+- **Single-tariff Recorder lookup optimization** — `_fetch_base_sums_before()` tracks found statistic IDs rather than `val == 0.0`, avoiding unnecessary 10-year fallback queries when NT consumption is legitimately `0.0`.
+- **Clean shutdown during historical import & startup ID discovery backoff** — `run_historical_import()` and `fetch_range()` now exit cleanly on `SIGTERM`, `resolve_portal_ids_with_backoff()` retries transient startup discovery errors, and state/session/cache files are written atomically via `.tmp` + `os.replace()`.
+- **Reduced redundant portal requests** — skips duplicate `is_session_valid()` checks during re-authentication, adds 401/405 retry to `fetch_monthly_consumption()`, removes dead `wait_for_bootstrap_and_authenticate()`, and updates the HTTP `User-Agent`.
+
 ## [0.4.2] - 2026-12-09
 
 ### Fixed

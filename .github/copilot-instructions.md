@@ -12,7 +12,8 @@ This repository hosts Home Assistant Apps (add-ons), currently:
 Run the test suite locally before pushing or opening a PR:
 
 ```bash
-pip install -r zsdis_diportal_client/requirements.txt pytest pytest-asyncio pyyaml tzdata
+pip install -r zsdis_diportal_client/requirements.txt pytest pytest-asyncio pyyaml tzdata ruff
+ruff check zsdis_diportal_client tests
 pytest -v
 ```
 
