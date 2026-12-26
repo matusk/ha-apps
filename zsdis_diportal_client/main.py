@@ -17,10 +17,13 @@ import signal
 import sys
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Optional
 
+from ha_integration import (
+    HomeAssistantIntegration,
+    parse_tariff_history,
+    resolve_tariff_rates,
+)
 from hdo_parser import HDOParser, get_slovak_tz
-from ha_integration import HomeAssistantIntegration
 from zsdis_client import ZSDISClient
 
 logging.basicConfig(
@@ -50,7 +53,7 @@ def _now_local() -> datetime:
 
 # ─── Config ──────────────────────────────────────────────────────────────────
 
-def load_config(config_path: Optional[Path] = None) -> dict:
+def load_config(config_path: Path | None = None) -> dict:
     """Load add-on options from JSON, falling back to safe defaults."""
     path = config_path or CONFIG_PATH
     defaults: dict = {
@@ -64,6 +67,9 @@ def load_config(config_path: Optional[Path] = None) -> dict:
         'hdo_water_heater': '',
         'tariff_high_rate': 0.18,
         'tariff_low_rate': 0.12,
+        'tariff_history': [],
+        'recalculate_costs': False,
+        'twocaptcha_low_balance_threshold': TWOCAPTCHA_LOW_BALANCE_USD,
         'update_hour': _DEFAULT_UPDATE_HOUR,
         'historical_start_date': '2024-01-01',
         'historical_import': True,
@@ -87,6 +93,12 @@ def load_config(config_path: Optional[Path] = None) -> dict:
     except (TypeError, ValueError):
         defaults['update_hour'] = _DEFAULT_UPDATE_HOUR
 
+    try:
+        threshold = float(defaults['twocaptcha_low_balance_threshold'])
+        defaults['twocaptcha_low_balance_threshold'] = max(0.0, threshold)
+    except (TypeError, ValueError):
+        defaults['twocaptcha_low_balance_threshold'] = TWOCAPTCHA_LOW_BALANCE_USD
+
     return defaults
 
 
@@ -103,7 +115,9 @@ def load_state() -> dict:
 
 def save_state(state: dict) -> None:
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(state, indent=2), encoding='utf-8')
+    tmp_path = STATE_FILE.with_name(f"{STATE_FILE.name}.tmp")
+    tmp_path.write_text(json.dumps(state, indent=2), encoding='utf-8')
+    os.replace(tmp_path, STATE_FILE)
 
 
 def update_incomplete_dates(
@@ -170,7 +184,7 @@ def compute_fetch_start_date(state: dict, yesterday: date) -> date:
 
 async def _sleep_interruptible(
     seconds: float,
-    stop_event: Optional[asyncio.Event] = None,
+    stop_event: asyncio.Event | None = None,
 ) -> bool:
     """
     Sleep up to *seconds*, returning True early if *stop_event* is set.
@@ -183,14 +197,14 @@ async def _sleep_interruptible(
     try:
         await asyncio.wait_for(stop_event.wait(), timeout=seconds)
         return True
-    except asyncio.TimeoutError:
+    except TimeoutError:
         return False
 
 
 async def _sleep_wait_events(
     seconds: float,
-    stop_event: Optional[asyncio.Event] = None,
-    wake_event: Optional[asyncio.Event] = None,
+    stop_event: asyncio.Event | None = None,
+    wake_event: asyncio.Event | None = None,
 ) -> str:
     """
     Sleep up to *seconds*, returning 'stopped', 'wake', or 'timeout'.
@@ -231,8 +245,8 @@ async def _sleep_wait_events(
 
 def compute_next_run(
     target_hour: int,
-    now: Optional[datetime] = None,
-    min_date: Optional[date] = None,
+    now: datetime | None = None,
+    min_date: date | None = None,
     randomise_minute: bool = True,
 ) -> tuple[datetime, str]:
     """
@@ -271,9 +285,9 @@ async def sleep_until_next_run(
     client: ZSDISClient,
     keep_alive: bool = False,
     randomise_minute: bool = True,
-    min_date: Optional[date] = None,
-    stop_event: Optional[asyncio.Event] = None,
-    wake_event: Optional[asyncio.Event] = None,
+    min_date: date | None = None,
+    stop_event: asyncio.Event | None = None,
+    wake_event: asyncio.Event | None = None,
 ) -> bool:
     """
     Sleep until the next occurrence of *target_hour*, or return early on *wake_event*.
@@ -322,7 +336,7 @@ async def sleep_until_next_run(
             )
             if not await client.is_session_valid():
                 logger.info("Session expired during idle — re-authenticating...")
-                if not await client.ensure_authenticated():
+                if not await client.ensure_authenticated(skip_initial_session_check=True):
                     return True
         else:
             outcome = await _sleep_wait_events(wait_seconds, stop_event, wake_event)
@@ -331,16 +345,56 @@ async def sleep_until_next_run(
 
 # ─── Core tasks ───────────────────────────────────────────────────────────────
 
+def _extract_monthly_info(monthly_data: list) -> tuple[float | None, dict]:
+    """Extract billed consumption and billing period attributes from monthly history."""
+    if not monthly_data or not isinstance(monthly_data[0], dict):
+        return None, {}
+
+    entry = monthly_data[0]
+    raw_val = entry.get('billedConsumption')
+    monthly_kwh = float(raw_val) if raw_val is not None else None
+
+    meta: dict = {}
+    field_map = (
+        ('billing_period', ('billingPeriod', 'period', 'monthYear', 'periodName')),
+        ('period_from', ('dateFrom', 'from', 'periodFrom', 'startDate')),
+        ('period_to', ('dateTo', 'to', 'periodTo', 'endDate')),
+        ('billing_year', ('year',)),
+        ('billing_month', ('month',)),
+    )
+    for out_key, candidates in field_map:
+        for cand in candidates:
+            val = entry.get(cand)
+            if val is not None and val != '':
+                meta[out_key] = val
+                break
+
+    if 'billing_period' not in meta and meta.get('billing_year') and meta.get('billing_month'):
+        try:
+            meta['billing_period'] = (
+                f"{int(meta['billing_year']):04d}-{int(meta['billing_month']):02d}"
+            )
+        except (TypeError, ValueError):
+            pass
+
+    return monthly_kwh, meta
+
+
 async def fetch_and_publish_day(
     client: ZSDISClient,
     ha: HomeAssistantIntegration,
     target_date: date,
     config: dict,
     nt_intervals: list,
-) -> tuple[bool, Optional[dict]]:
+    skip_session_check: bool = False,
+) -> tuple[bool, dict | None]:
     """Fetch one day's data and push sensors + statistics to HA."""
     logger.info(f"Fetching data for {target_date}...")
-    data = await client.fetch_day(target_date, nt_intervals)
+    data = await client.fetch_day(
+        target_date,
+        nt_intervals,
+        skip_session_check=skip_session_check,
+    )
 
     if not data:
         logger.warning(f"No data returned for {target_date}")
@@ -349,19 +403,39 @@ async def fetch_and_publish_day(
     vt = data['vt_kwh']
     nt = data['nt_kwh']
     total = data['total_kwh']
-    high_rate = float(config['tariff_high_rate'])
-    low_rate = float(config['tariff_low_rate'])
+    tariff_history = parse_tariff_history(config.get('tariff_history'))
+    default_high = float(config['tariff_high_rate'])
+    default_low = float(config['tariff_low_rate'])
+    high_rate, low_rate = resolve_tariff_rates(
+        target_date, default_high, default_low, tariff_history
+    )
     cost = vt * high_rate + nt * low_rate
 
     logger.info(f"  Total={total:.3f} kWh  VT={vt:.3f}  NT={nt:.3f}  Cost={cost:.2f}€")
 
+    stat_ok = await ha.import_day_statistics(
+        data,
+        tariff_high_rate=default_high,
+        tariff_low_rate=default_low,
+        tariff_history=tariff_history,
+    )
+    if not stat_ok:
+        logger.error(
+            f"Statistics import failed for {target_date} — will retry on next run"
+        )
+
     monthly_kwh = None
+    monthly_meta: dict = {}
     try:
         monthly_data = await client.fetch_monthly_consumption()
-        if monthly_data:
-            monthly_kwh = monthly_data[0].get('billedConsumption')
+        monthly_kwh, monthly_meta = _extract_monthly_info(monthly_data)
     except Exception as e:
         logger.warning(f"Could not fetch monthly consumption: {e}")
+
+    current_month_kwh = None
+    if stat_ok:
+        current_month_kwh = await ha.get_current_month_consumption(target_date)
+    current_month_label = f"{target_date.year:04d}-{target_date.month:02d}"
 
     ok = await ha.publish_energy_sensors(
         date_str=str(target_date),
@@ -372,18 +446,10 @@ async def fetch_and_publish_day(
         tariff_high_rate=high_rate,
         tariff_low_rate=low_rate,
         monthly_kwh=monthly_kwh,
+        monthly_meta=monthly_meta,
+        current_month_kwh=current_month_kwh,
+        current_month_label=current_month_label,
     )
-
-    if ok:
-        stat_ok = await ha.import_day_statistics(
-            data,
-            tariff_high_rate=high_rate,
-            tariff_low_rate=low_rate,
-        )
-        if not stat_ok:
-            logger.warning(
-                f"Statistics import failed for {target_date} — Energy Dashboard may lag"
-            )
 
     interval_count = int(data.get('interval_count', len(data.get('intervals') or [])))
     is_complete = bool(data.get('is_complete', True))
@@ -395,12 +461,164 @@ async def fetch_and_publish_day(
         'nt_kwh': nt,
         'cost': cost,
         'monthly_kwh': monthly_kwh,
+        'monthly_meta': monthly_meta,
+        'current_month_kwh': current_month_kwh,
+        'current_month_label': current_month_label,
         'tariff_high_rate': high_rate,
         'tariff_low_rate': low_rate,
         'interval_count': interval_count,
         'is_complete': is_complete,
     }
-    return ok, last_day_data
+    return bool(ok and stat_ok), last_day_data
+
+
+async def sync_missing_days(
+    client: ZSDISClient,
+    ha: HomeAssistantIntegration,
+    parser: HDOParser,
+    start_date: date,
+    end_date: date,
+    config: dict,
+    state: dict,
+    fallback_nt_intervals: list,
+    stop_event: asyncio.Event | None = None,
+) -> bool:
+    """
+    Atomically fetch and import all missing/incomplete days in [start_date, end_date].
+
+    Fetches every day first, imports all hourly statistics in a single Recorder batch
+    (preventing partial cumulative-sum spikes on mid-range failures), and publishes
+    the snapshot sensors once for the newest day.
+    """
+    if start_date > end_date:
+        return True
+
+    primary_code = config.get('hdo_primary', '')
+    tariff_history = parse_tariff_history(config.get('tariff_history'))
+    default_high = float(config['tariff_high_rate'])
+    default_low = float(config['tariff_low_rate'])
+
+    fetched_records: list[dict] = []
+    current = start_date
+    while current <= end_date:
+        if stop_event and stop_event.is_set():
+            return False
+
+        day_intervals = (
+            parser.get_intervals_for_date(primary_code, current)
+            if primary_code
+            else []
+        ) or fallback_nt_intervals
+
+        logger.info(f"Fetching data for {current}...")
+        data = await client.fetch_day(
+            current,
+            day_intervals,
+            skip_session_check=True,
+        )
+        if not data:
+            logger.warning(f"No data returned for {current} — aborting batch sync")
+            return False
+
+        vt = data['vt_kwh']
+        nt = data['nt_kwh']
+        total = data['total_kwh']
+        day_high, day_low = resolve_tariff_rates(
+            current, default_high, default_low, tariff_history
+        )
+        cost = vt * day_high + nt * day_low
+        logger.info(f"  Total={total:.3f} kWh  VT={vt:.3f}  NT={nt:.3f}  Cost={cost:.2f}€")
+        fetched_records.append(data)
+        current += timedelta(days=1)
+
+    stat_ok = await ha.import_historical_statistics(
+        fetched_records,
+        reset_sums=False,
+        tariff_high_rate=default_high,
+        tariff_low_rate=default_low,
+        tariff_history=tariff_history,
+    )
+    if not stat_ok:
+        logger.error(
+            f"Statistics batch import failed for {start_date} -> {end_date} — will retry"
+        )
+        return False
+
+    newest = fetched_records[-1]
+    newest_date = date.fromisoformat(newest['date'])
+    newest_vt = newest['vt_kwh']
+    newest_nt = newest['nt_kwh']
+    newest_total = newest['total_kwh']
+    high_rate, low_rate = resolve_tariff_rates(
+        newest_date, default_high, default_low, tariff_history
+    )
+    newest_cost = newest_vt * high_rate + newest_nt * low_rate
+
+    monthly_kwh = None
+    monthly_meta: dict = {}
+    try:
+        monthly_data = await client.fetch_monthly_consumption()
+        monthly_kwh, monthly_meta = _extract_monthly_info(monthly_data)
+    except Exception as e:
+        logger.warning(f"Could not fetch monthly consumption: {e}")
+
+    current_month_kwh = await ha.get_current_month_consumption(newest_date)
+    current_month_label = f"{newest_date.year:04d}-{newest_date.month:02d}"
+
+    sensors_ok = await ha.publish_energy_sensors(
+        date_str=newest['date'],
+        total_kwh=newest_total,
+        vt_kwh=newest_vt,
+        nt_kwh=newest_nt,
+        cost_eur=newest_cost,
+        tariff_high_rate=high_rate,
+        tariff_low_rate=low_rate,
+        monthly_kwh=monthly_kwh,
+        monthly_meta=monthly_meta,
+        current_month_kwh=current_month_kwh,
+        current_month_label=current_month_label,
+    )
+    if not sensors_ok:
+        return False
+
+    prev_last = state.get('last_imported_date')
+    if not prev_last or newest['date'] > prev_last:
+        state['last_imported_date'] = newest['date']
+
+    for rec in fetched_records:
+        rec_date = date.fromisoformat(rec['date'])
+        update_incomplete_dates(
+            state,
+            rec_date,
+            bool(rec.get('is_complete', True)),
+            int(rec.get('interval_count', len(rec.get('intervals') or []))),
+        )
+
+    state['last_day_data'] = {
+        'date': newest['date'],
+        'total_kwh': newest_total,
+        'vt_kwh': newest_vt,
+        'nt_kwh': newest_nt,
+        'cost': newest_cost,
+        'monthly_kwh': monthly_kwh,
+        'monthly_meta': monthly_meta,
+        'current_month_kwh': current_month_kwh,
+        'current_month_label': current_month_label,
+        'tariff_high_rate': high_rate,
+        'tariff_low_rate': low_rate,
+        'interval_count': int(newest.get('interval_count', len(newest.get('intervals') or []))),
+        'is_complete': bool(newest.get('is_complete', True)),
+    }
+    save_state(state)
+    return True
+
+
+def _persist_rejected_credentials(client: ZSDISClient, state: dict | None) -> None:
+    """Persist rejected credential hash to state so restarts don't burn 2Captcha credit."""
+    if state is not None and client.credentials_hash:
+        if state.get('failed_credentials_hash') != client.credentials_hash:
+            state['failed_credentials_hash'] = client.credentials_hash
+            save_state(state)
 
 
 async def authenticate_with_backoff(
@@ -408,14 +626,33 @@ async def authenticate_with_backoff(
     ha: HomeAssistantIntegration,
     stop_event: asyncio.Event,
     delays: tuple[int, ...] = STARTUP_AUTH_BACKOFF_SECONDS,
+    state: dict | None = None,
 ) -> bool:
     """
     Authenticate with ZSDIS on startup, retrying with exponential backoff if
     the initial attempt fails (e.g. network not ready or temporary outage).
+    Stops retrying immediately when the portal rejects credentials to avoid
+    wasting 2Captcha balance.
     """
     if await client.ensure_authenticated():
+        if state is not None and state.pop('failed_credentials_hash', None):
+            save_state(state)
         await ha.dismiss_persistent_notification(AUTH_NOTIFICATION_ID)
         return True
+
+    if getattr(client, 'credentials_rejected', False) is True:
+        _persist_rejected_credentials(client, state)
+        await ha.send_persistent_notification(
+            AUTH_NOTIFICATION_ID,
+            title="ZSDIS Diportal — Invalid Portal Credentials",
+            message=(
+                "diportal.sk rejected the configured portal_username / portal_password. "
+                "Automatic 2Captcha retries are paused to protect your balance. "
+                "Update your credentials in Configuration and restart the app."
+            ),
+        )
+        await stop_event.wait()
+        return False
 
     await ha.send_persistent_notification(
         AUTH_NOTIFICATION_ID,
@@ -437,8 +674,24 @@ async def authenticate_with_backoff(
 
         attempt_idx += 1
         if await client.ensure_authenticated():
+            if state is not None and state.pop('failed_credentials_hash', None):
+                save_state(state)
             await ha.dismiss_persistent_notification(AUTH_NOTIFICATION_ID)
             return True
+
+        if getattr(client, 'credentials_rejected', False) is True:
+            _persist_rejected_credentials(client, state)
+            await ha.send_persistent_notification(
+                AUTH_NOTIFICATION_ID,
+                title="ZSDIS Diportal — Invalid Portal Credentials",
+                message=(
+                    "diportal.sk rejected the configured portal_username / portal_password. "
+                    "Automatic 2Captcha retries are paused to protect your balance. "
+                    "Update your credentials in Configuration and restart the app."
+                ),
+            )
+            await stop_event.wait()
+            return False
 
     return False
 
@@ -447,7 +700,8 @@ async def update_twocaptcha_balance(
     client: ZSDISClient,
     ha: HomeAssistantIntegration,
     state: dict,
-) -> Optional[float]:
+    low_balance_threshold: float = TWOCAPTCHA_LOW_BALANCE_USD,
+) -> float | None:
     """Query 2Captcha balance, publish HA sensor, and warn if credit is low."""
     balance = await client.get_twocaptcha_balance()
     if balance is None:
@@ -457,12 +711,13 @@ async def update_twocaptcha_balance(
     state['last_twocaptcha_balance'] = balance
     save_state(state)
 
-    if balance < TWOCAPTCHA_LOW_BALANCE_USD:
+    if low_balance_threshold > 0 and balance < low_balance_threshold:
         await ha.send_persistent_notification(
             BALANCE_NOTIFICATION_ID,
             title="ZSDIS Diportal — Low 2Captcha Balance",
             message=(
-                f"Your 2Captcha balance is low (${balance:.2f} USD). "
+                f"Your 2Captcha balance is low (${balance:.2f} USD, threshold "
+                f"${low_balance_threshold:.2f} USD). "
                 "Top up your account to keep automatic ZSDIS login working."
             ),
         )
@@ -477,8 +732,9 @@ async def run_historical_import(
     config: dict,
     state: dict,
     nt_intervals: list,
+    stop_event: asyncio.Event | None = None,
 ) -> None:
-    """Import missing historical data into HA statistics batch-by-batch."""
+    """Import missing historical data into HA statistics batch-by-batch (interruptible)."""
     if state.get('historical_complete'):
         logger.info("Historical import already completed — skipping")
         return
@@ -521,19 +777,36 @@ async def run_historical_import(
 
     high_rate = float(config['tariff_high_rate'])
     low_rate = float(config['tariff_low_rate'])
+    tariff_history = parse_tariff_history(config.get('tariff_history'))
 
     while current <= yesterday:
+        if stop_event and stop_event.is_set():
+            logger.info("Historical import interrupted by shutdown signal — will resume next start")
+            had_error = True
+            break
+
         batch_end = min(current + timedelta(days=29), yesterday)
         batch_num += 1
         logger.info(f"  Batch {batch_num}: {current} -> {batch_end}")
 
-        records = await client.fetch_range(current, batch_end, nt_intervals)
+        records = await client.fetch_range(
+            current,
+            batch_end,
+            nt_intervals,
+            stop_event=stop_event,
+        )
+        if stop_event and stop_event.is_set():
+            logger.info("Historical import interrupted mid-batch — will resume next start")
+            had_error = True
+            break
+
         if records:
             ok = await ha.import_historical_statistics(
                 records,
                 reset_sums=is_fresh_start,
                 tariff_high_rate=high_rate,
                 tariff_low_rate=low_rate,
+                tariff_history=tariff_history,
             )
             if not ok:
                 logger.error(
@@ -549,7 +822,10 @@ async def run_historical_import(
         current = batch_end + timedelta(days=1)
         if current <= yesterday:
             logger.info("  Pausing 10s between batches...")
-            await asyncio.sleep(10)
+            if await _sleep_interruptible(10, stop_event):
+                logger.info("Historical import interrupted during pause — will resume next start")
+                had_error = True
+                break
 
     if not had_error:
         if imported_any:
@@ -566,10 +842,17 @@ async def update_tariff_sensors(
     parser: HDOParser,
     config: dict,
 ) -> tuple[dict, list]:
-    """Fetch current HDO schedule, sync to HA Schedule Helpers, and publish tariff sensors."""
+    """Fetch current HDO schedule, sync to HA Schedule Helpers, and publish tariff & price sensors."""
     status = await parser.get_current_status()
     primary_code = config.get('hdo_primary', '')
     wh_code = config.get('hdo_water_heater', '')
+    tariff_history = parse_tariff_history(config.get('tariff_history'))
+    high_rate, low_rate = resolve_tariff_rates(
+        _now_local().date(),
+        float(config['tariff_high_rate']),
+        float(config['tariff_low_rate']),
+        tariff_history,
+    )
 
     intervals_primary = parser.get_cached_intervals(primary_code)
     primary_entity_id = None
@@ -594,10 +877,14 @@ async def update_tariff_sensors(
 
     sot_intervals: list = []
     if primary_entity_id:
-        sot_intervals = await ha.get_schedule_intervals(primary_entity_id)
+        yesterday = _now_local().date() - timedelta(days=1)
+        sot_intervals = await ha.get_schedule_intervals(
+            primary_entity_id,
+            target_date=yesterday,
+        )
 
     if not sot_intervals:
-        logger.info("Using freshly scraped intervals as SoT fallback (history unavailable yet).")
+        logger.info("Using freshly scraped intervals as SoT fallback.")
         sot_intervals = intervals_primary
 
     await ha.publish_tariff_sensors(
@@ -605,6 +892,8 @@ async def update_tariff_sensors(
         next_switch=status.get('next_switch', 'unknown'),
         hdo_primary_active=status.get('hdo_primary_active', False),
         primary_code=primary_code,
+        tariff_high_rate=high_rate,
+        tariff_low_rate=low_rate,
     )
     logger.info(
         f"  Tariff: {status.get('primary_tariff', 'unknown')}, "
@@ -624,13 +913,16 @@ async def tariff_and_sensor_watchdog(
 ) -> None:
     """
     Background loop that:
-      1. Keeps sensor.zsdis_current_tariff accurate across HDO switching boundaries
-         using cached intervals (no external HTTP calls).
+      1. Keeps sensor.zsdis_current_tariff and sensor.zsdis_current_price accurate
+         across HDO switching boundaries using cached intervals (no external HTTP calls).
       2. Detects Home Assistant Core restarts (missing sensor.zsdis_last_sync) and
-         immediately re-publishes cached energy and tariff sensors.
+         immediately re-publishes cached energy, tariff, and price sensors.
     """
     primary_code = config.get('hdo_primary', '')
-    last_tariff_key: Optional[tuple[str, str]] = None
+    default_high = float(config['tariff_high_rate'])
+    default_low = float(config['tariff_low_rate'])
+    tariff_history = parse_tariff_history(config.get('tariff_history'))
+    last_tariff_key: tuple[str, str, float, float] | None = None
 
     while not stop_event.is_set():
         stopped = await _sleep_interruptible(interval_seconds, stop_event)
@@ -638,6 +930,9 @@ async def tariff_and_sensor_watchdog(
             break
 
         try:
+            high_rate, low_rate = resolve_tariff_rates(
+                _now_local().date(), default_high, default_low, tariff_history
+            )
             ha_restarted = not await ha.entity_exists('sensor.zsdis_last_sync')
             if ha_restarted:
                 logger.info("Detected missing ZSDIS sensors (HA restarted?) — re-publishing cached states...")
@@ -652,6 +947,9 @@ async def tariff_and_sensor_watchdog(
                         tariff_high_rate=last_day['tariff_high_rate'],
                         tariff_low_rate=last_day['tariff_low_rate'],
                         monthly_kwh=last_day.get('monthly_kwh'),
+                        monthly_meta=last_day.get('monthly_meta'),
+                        current_month_kwh=last_day.get('current_month_kwh'),
+                        current_month_label=last_day.get('current_month_label'),
                     )
                 last_balance = state.get('last_twocaptcha_balance')
                 if last_balance is not None:
@@ -662,6 +960,8 @@ async def tariff_and_sensor_watchdog(
                 tariff_key = (
                     status.get('primary_tariff', 'unknown'),
                     status.get('next_switch', 'unknown'),
+                    high_rate,
+                    low_rate,
                 )
                 if ha_restarted or tariff_key != last_tariff_key:
                     await ha.publish_tariff_sensors(
@@ -669,10 +969,49 @@ async def tariff_and_sensor_watchdog(
                         next_switch=tariff_key[1],
                         hdo_primary_active=status.get('hdo_primary_active', False),
                         primary_code=primary_code,
+                        tariff_high_rate=high_rate,
+                        tariff_low_rate=low_rate,
                     )
                     last_tariff_key = tariff_key
+            elif ha_restarted or last_tariff_key != ('high', 'unknown', high_rate, low_rate):
+                await ha.publish_tariff_sensors(
+                    current_tariff='high',
+                    next_switch='unknown',
+                    hdo_primary_active=False,
+                    primary_code='',
+                    tariff_high_rate=high_rate,
+                    tariff_low_rate=low_rate,
+                )
+                last_tariff_key = ('high', 'unknown', high_rate, low_rate)
         except Exception as e:
             logger.debug(f"Watchdog iteration error: {e}")
+
+
+async def recalculate_costs_watcher(
+    ha: HomeAssistantIntegration,
+    config: dict,
+    recalculate_event: asyncio.Event,
+    stop_event: asyncio.Event,
+) -> None:
+    """Wait for `zsdis_diportal_recalculate_costs` events and run offline cost recalculation."""
+    while not stop_event.is_set():
+        outcome = await _sleep_wait_events(3600.0, stop_event, recalculate_event)
+        if outcome == 'stopped':
+            break
+        if outcome != 'wake':
+            continue
+        recalculate_event.clear()
+        logger.info("Running offline cost recalculation (triggered by HA event)...")
+        tariff_history = parse_tariff_history(config.get('tariff_history'))
+        ok = await ha.recalculate_cost_statistics(
+            default_high_rate=float(config['tariff_high_rate']),
+            default_low_rate=float(config['tariff_low_rate']),
+            tariff_history=tariff_history,
+        )
+        if ok:
+            logger.info("Offline cost recalculation complete.")
+        else:
+            logger.error("Offline cost recalculation failed.")
 
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
@@ -718,6 +1057,28 @@ async def resolve_portal_ids(client: ZSDISClient, config: dict) -> bool:
     return True
 
 
+async def resolve_portal_ids_with_backoff(
+    client: ZSDISClient,
+    config: dict,
+    stop_event: asyncio.Event,
+    delays: tuple[int, ...] = STARTUP_AUTH_BACKOFF_SECONDS,
+) -> bool:
+    """Resolve portal IDs on startup, retrying with backoff on transient failures."""
+    if await resolve_portal_ids(client, config):
+        return True
+
+    attempt_idx = 0
+    while not stop_event.is_set():
+        delay = delays[min(attempt_idx, len(delays) - 1)]
+        logger.warning(f"Portal ID resolution failed — retrying in {delay}s...")
+        if await _sleep_interruptible(delay, stop_event):
+            return False
+        attempt_idx += 1
+        if await resolve_portal_ids(client, config):
+            return True
+    return False
+
+
 async def main() -> None:
     logger.info("=" * 60)
     logger.info("ZSDIS Diportal Client starting...")
@@ -733,6 +1094,9 @@ async def main() -> None:
     update_hour = int(config.get('update_hour', _DEFAULT_UPDATE_HOUR))
     keep_alive_ping = bool(config.get('keep_alive_ping', False))
     randomise_run_minute = bool(config.get('randomise_run_minute', True))
+    low_balance_threshold = float(
+        config.get('twocaptcha_low_balance_threshold', TWOCAPTCHA_LOW_BALANCE_USD)
+    )
 
     stop_event = asyncio.Event()
     _register_signal_handlers(stop_event)
@@ -745,16 +1109,34 @@ async def main() -> None:
         portal_password=config.get('portal_password', ''),
         delivery_point_id=config.get('delivery_point_id', ''),
         business_partner_id=config.get('business_partner_id', ''),
+        failed_credentials_hash=state.get('failed_credentials_hash', ''),
     )
     parser = HDOParser(
         primary_code=config.get('hdo_primary', ''),
         water_heater_code=config.get('hdo_water_heater', ''),
     )
-    watchdog_task: Optional[asyncio.Task] = None
-    sync_listener_task: Optional[asyncio.Task] = None
+    watchdog_task: asyncio.Task | None = None
+    sync_listener_task: asyncio.Task | None = None
+    recalc_watcher_task: asyncio.Task | None = None
     sync_now_event = asyncio.Event()
+    recalculate_now_event = asyncio.Event()
 
     try:
+        # ── Offline Cost Recalculation (no portal login needed) ──
+        if config.get('recalculate_costs', False):
+            logger.info("RECALCULATE COSTS enabled — recalculating cost_* statistics offline...")
+            tariff_history = parse_tariff_history(config.get('tariff_history'))
+            ok_recalc = await ha.recalculate_cost_statistics(
+                default_high_rate=float(config['tariff_high_rate']),
+                default_low_rate=float(config['tariff_low_rate']),
+                tariff_history=tariff_history,
+            )
+            if ok_recalc:
+                logger.info("Offline cost recalculation complete.")
+            else:
+                logger.error("Offline cost recalculation failed.")
+            await ha.disable_recalculate_costs()
+
         # ── Force Re-import ──
         if config.get('force_reimport', False):
             logger.warning("FORCE RE-IMPORT enabled — resetting historical state")
@@ -765,15 +1147,17 @@ async def main() -> None:
 
         # ── Authentication ──
         logger.info("Authenticating with diportal.sk...")
-        if not await authenticate_with_backoff(client, ha, stop_event):
+        if not await authenticate_with_backoff(client, ha, stop_event, state=state):
             return
 
         logger.info("Authenticated!")
-        await update_twocaptcha_balance(client, ha, state)
+        await update_twocaptcha_balance(
+            client, ha, state, low_balance_threshold=low_balance_threshold
+        )
 
         # ── Discover / Resolve IDs ──
-        if not await resolve_portal_ids(client, config):
-            sys.exit(1)
+        if not await resolve_portal_ids_with_backoff(client, config, stop_event):
+            return
 
         # ── HDO status & Tariff sensors ──
         _, nt_intervals = await update_tariff_sensors(ha, parser, config)
@@ -781,7 +1165,11 @@ async def main() -> None:
         # ── Historical import (first run only) ──
         if config.get('historical_import', True) and not state.get('historical_complete'):
             logger.info("Starting historical data import...")
-            await run_historical_import(client, ha, config, state, nt_intervals)
+            await run_historical_import(
+                client, ha, config, state, nt_intervals, stop_event=stop_event
+            )
+            if stop_event.is_set():
+                return
 
         # ── Fetch any missing (or incomplete) days immediately on startup ──
         yesterday = _now_local().date() - timedelta(days=1)
@@ -798,6 +1186,9 @@ async def main() -> None:
                 tariff_high_rate=last_day_data['tariff_high_rate'],
                 tariff_low_rate=last_day_data['tariff_low_rate'],
                 monthly_kwh=last_day_data.get('monthly_kwh'),
+                monthly_meta=last_day_data.get('monthly_meta'),
+                current_month_kwh=last_day_data.get('current_month_kwh'),
+                current_month_label=last_day_data.get('current_month_label'),
             )
 
         start_fetch_date = compute_fetch_start_date(state, yesterday)
@@ -805,34 +1196,31 @@ async def main() -> None:
             start_fetch_date = yesterday
 
         if start_fetch_date <= yesterday:
-            current = start_fetch_date
-            while current <= yesterday and not stop_event.is_set():
-                ok, day_data = await fetch_and_publish_day(
-                    client, ha, current, config, nt_intervals
-                )
-                if ok:
-                    prev_last = state.get('last_imported_date')
-                    if not prev_last or str(current) > prev_last:
-                        state['last_imported_date'] = str(current)
-                    if day_data:
-                        state['last_day_data'] = day_data
-                        update_incomplete_dates(
-                            state,
-                            current,
-                            day_data.get('is_complete', True),
-                            day_data.get('interval_count', 0),
-                        )
-                    save_state(state)
-                else:
-                    break
-                current += timedelta(days=1)
+            await sync_missing_days(
+                client,
+                ha,
+                parser,
+                start_fetch_date,
+                yesterday,
+                config,
+                state,
+                nt_intervals,
+                stop_event=stop_event,
+            )
 
-        # ── Start background watchdog & manual sync event listener ──
+        # ── Start background watchdog & manual sync / recalculate event listeners ──
         watchdog_task = asyncio.create_task(
             tariff_and_sensor_watchdog(ha, parser, config, state, stop_event)
         )
         sync_listener_task = asyncio.create_task(
-            ha.listen_for_sync_events(sync_now_event, stop_event)
+            ha.listen_for_sync_events(
+                sync_now_event,
+                stop_event,
+                recalculate_event=recalculate_now_event,
+            )
+        )
+        recalc_watcher_task = asyncio.create_task(
+            recalculate_costs_watcher(ha, config, recalculate_now_event, stop_event)
         )
 
         # ── Main loop: run once daily at update_hour (configurable minute) ──
@@ -842,7 +1230,7 @@ async def main() -> None:
             f"minute mode: {minute_mode}"
         )
 
-        min_next_date: Optional[date] = None
+        min_next_date: date | None = None
 
         while not stop_event.is_set():
             should_run = await sleep_until_next_run(
@@ -877,18 +1265,25 @@ async def main() -> None:
 
                 if not await client.is_session_valid():
                     logger.info("Session expired — re-authenticating...")
-                    if not await client.ensure_authenticated():
+                    if not await client.ensure_authenticated(skip_initial_session_check=True):
                         logger.error(
                             f"Re-authentication failed (attempt {attempt}/{max_retries})"
                         )
                         auth_failed_final = True
+                        if getattr(client, 'credentials_rejected', False) is True:
+                            _persist_rejected_credentials(client, state)
+                            break
                         if attempt < max_retries:
                             await _sleep_interruptible(retry_delay_seconds, stop_event)
                         continue
+                    if state.pop('failed_credentials_hash', None):
+                        save_state(state)
                     await ha.dismiss_persistent_notification(AUTH_NOTIFICATION_ID)
 
                 auth_failed_final = False
-                await update_twocaptcha_balance(client, ha, state)
+                await update_twocaptcha_balance(
+                    client, ha, state, low_balance_threshold=low_balance_threshold
+                )
 
                 parser.invalidate_cache()
                 _, nt_intervals = await update_tariff_sensors(ha, parser, config)
@@ -902,29 +1297,17 @@ async def main() -> None:
                     fetch_failed_final = False
                     break
 
-                all_ok = True
-                current = start_fetch_date
-                while current <= yesterday and not stop_event.is_set():
-                    ok, day_data = await fetch_and_publish_day(
-                        client, ha, current, config, nt_intervals
-                    )
-                    if ok:
-                        prev_last = state.get('last_imported_date')
-                        if not prev_last or str(current) > prev_last:
-                            state['last_imported_date'] = str(current)
-                        if day_data:
-                            state['last_day_data'] = day_data
-                            update_incomplete_dates(
-                                state,
-                                current,
-                                day_data.get('is_complete', True),
-                                day_data.get('interval_count', 0),
-                            )
-                        save_state(state)
-                    else:
-                        all_ok = False
-                        break
-                    current += timedelta(days=1)
+                all_ok = await sync_missing_days(
+                    client,
+                    ha,
+                    parser,
+                    start_fetch_date,
+                    yesterday,
+                    config,
+                    state,
+                    nt_intervals,
+                    stop_event=stop_event,
+                )
 
                 if all_ok:
                     logger.info("Daily run complete")
@@ -943,14 +1326,25 @@ async def main() -> None:
 
             if not stop_event.is_set():
                 if auth_failed_final:
-                    await ha.send_persistent_notification(
-                        AUTH_NOTIFICATION_ID,
-                        title="ZSDIS Diportal — Authentication Failed",
-                        message=(
-                            "Daily re-authentication with diportal.sk failed after 3 attempts. "
-                            "Check your credentials, 2Captcha balance, or update `cookie_string`."
-                        ),
-                    )
+                    if getattr(client, 'credentials_rejected', False) is True:
+                        await ha.send_persistent_notification(
+                            AUTH_NOTIFICATION_ID,
+                            title="ZSDIS Diportal — Invalid Portal Credentials",
+                            message=(
+                                "diportal.sk rejected the configured portal_username / portal_password. "
+                                "Automatic 2Captcha retries are paused to protect your balance. "
+                                "Update your credentials in Configuration and restart the app."
+                            ),
+                        )
+                    else:
+                        await ha.send_persistent_notification(
+                            AUTH_NOTIFICATION_ID,
+                            title="ZSDIS Diportal — Authentication Failed",
+                            message=(
+                                "Daily re-authentication with diportal.sk failed after 3 attempts. "
+                                "Check your credentials, 2Captcha balance, or update `cookie_string`."
+                            ),
+                        )
                 elif fetch_failed_final:
                     await ha.send_persistent_notification(
                         FETCH_NOTIFICATION_ID,
@@ -966,7 +1360,7 @@ async def main() -> None:
 
     finally:
         stop_event.set()
-        for bg_task in (watchdog_task, sync_listener_task):
+        for bg_task in (watchdog_task, sync_listener_task, recalc_watcher_task):
             if bg_task and not bg_task.done():
                 bg_task.cancel()
                 try:

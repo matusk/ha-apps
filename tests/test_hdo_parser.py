@@ -10,7 +10,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "zsdis_diportal_
 
 from hdo_parser import HDOParser
 
-
 SAMPLE_HTML = """
 <script>
 var schedules = [
@@ -119,3 +118,30 @@ async def test_hdo_unavailable_without_web_or_disk_cache(tmp_path):
     assert status["schedule_source"] == "unavailable"
     assert status["primary_tariff"] == "high"
     assert parser.get_cached_intervals("259") == []
+
+
+def test_hdo_per_date_history_lookup_and_fallback(tmp_path):
+    from datetime import date
+
+    cache_file = tmp_path / "hdo_cache.json"
+    parser = HDOParser(primary_code="259", cache_file=cache_file)
+
+    day1_sched = {"259": [(time(0, 30), time(8, 30))]}
+    day2_sched = {"259": [(time(1, 0), time(9, 0))]}
+    parser._save_disk_cache(day1_sched, cache_date=date(2026, 12, 20))
+    parser._save_disk_cache(day2_sched, cache_date=date(2026, 12, 21))
+
+    # Reload in a fresh parser instance
+    parser2 = HDOParser(primary_code="259", cache_file=cache_file)
+    parser2._schedule_cache = day2_sched
+
+    assert parser2.get_intervals_for_date("259", date(2026, 12, 20)) == [
+        (time(0, 30), time(8, 30))
+    ]
+    assert parser2.get_intervals_for_date("259", date(2026, 12, 21)) == [
+        (time(1, 0), time(9, 0))
+    ]
+    # Unrecorded date falls back to current cached schedule
+    assert parser2.get_intervals_for_date("259", date(2026, 12, 19)) == [
+        (time(1, 0), time(9, 0))
+    ]

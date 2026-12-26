@@ -9,9 +9,9 @@ import hashlib
 import json
 import logging
 import os
+import re
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Optional
 
 import aiohttp
 
@@ -27,9 +27,45 @@ TWOCAPTCHA_CREATE_TASK_URL = 'https://api.2captcha.com/createTask'
 TWOCAPTCHA_GET_RESULT_URL = 'https://api.2captcha.com/getTaskResult'
 TWOCAPTCHA_GET_BALANCE_URL = 'https://api.2captcha.com/getBalance'
 ZSDIS_RECAPTCHA_SITE_KEY = '6LfdaLUZAAAAAHCVziF1iDFvmCxAjlIP1xF6pjHg'
+USER_AGENT = (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) '
+    'Chrome/136.0.0.0 Safari/537.36'
+)
 
 RAW_RETENTION_DAYS = 7
 MIN_COMPLETE_INTERVALS = 92
+
+_SITEKEY_PATTERNS = (
+    re.compile(
+        r'''(?:site[Kk]ey|data-sitekey|recaptchaSiteKey)\s*["']?\s*[:=]\s*["'](6L[0-9A-Za-z_-]{38})["']'''
+    ),
+    re.compile(
+        r'''grecaptcha\.execute\(\s*["'](6L[0-9A-Za-z_-]{38})["']'''
+    ),
+)
+
+
+def _atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
+    """Atomically write text to *path* via a sibling temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.tmp")
+    tmp_path.write_text(text, encoding='utf-8')
+    if mode is not None:
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+    os.replace(tmp_path, path)
+
+
+def compute_credentials_hash(username: str, password: str) -> str:
+    """Return a SHA-256 hash of portal credentials, or empty string if incomplete."""
+    u = (username or "").strip()
+    p = (password or "").strip()
+    if not u or not p:
+        return ""
+    return hashlib.sha256(f"{u}\0{p}".encode()).hexdigest()
 
 
 class ZSDISClient:
@@ -45,6 +81,7 @@ class ZSDISClient:
         delivery_point_id: str = "",
         business_role_id: str = "KZ",
         source: str = "KOC",
+        failed_credentials_hash: str = "",
     ):
         self.cookie_string = (cookie_string or "").strip()
         self.twocaptcha_api_key = (twocaptcha_api_key or "").strip()
@@ -61,8 +98,18 @@ class ZSDISClient:
             if self.cookie_string
             else ""
         )
-        self.saved_hash: Optional[str] = None
-        self._session: Optional[aiohttp.ClientSession] = None
+        self.credentials_hash = compute_credentials_hash(
+            self.portal_username, self.portal_password
+        )
+        self.credentials_rejected: bool = bool(
+            self.credentials_hash and failed_credentials_hash == self.credentials_hash
+        )
+        self.last_auth_error: str | None = (
+            "Previously rejected portal credentials" if self.credentials_rejected else None
+        )
+        self.saved_hash: str | None = None
+        self._cached_site_key: str | None = None
+        self._session: aiohttp.ClientSession | None = None
 
     def set_ids(
         self,
@@ -106,9 +153,9 @@ class ZSDISClient:
         return False
 
     def _save_session(self) -> None:
-        """Persist current cookies to session.json with restrictive permissions."""
-        SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
-        SESSION_FILE.write_text(
+        """Persist current cookies atomically to session.json with restrictive permissions."""
+        _atomic_write_text(
+            SESSION_FILE,
             json.dumps(
                 {
                     'cookies': self.cookies,
@@ -117,12 +164,8 @@ class ZSDISClient:
                 },
                 indent=2,
             ),
-            encoding='utf-8',
+            mode=0o600,
         )
-        try:
-            os.chmod(SESSION_FILE, 0o600)
-        except OSError:
-            pass
         logger.info("Session saved to session.json")
 
     def _parse_cookie_string(self, raw: str) -> dict[str, str]:
@@ -166,11 +209,7 @@ class ZSDISClient:
     def _base_headers(self) -> dict[str, str]:
         """Standard headers for all diportal API requests."""
         return {
-            'User-Agent': (
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-                'AppleWebKit/537.36 (KHTML, like Gecko) '
-                'Chrome/120.0.0.0 Safari/537.36'
-            ),
+            'User-Agent': USER_AGENT,
             'Accept': 'application/json, text/plain, */*',
             'Accept-Language': 'sk-SK,sk;q=0.9,cs;q=0.8,en;q=0.7',
             'Origin': BASE_URL,
@@ -227,22 +266,30 @@ class ZSDISClient:
             logger.error(f"Session check error: {e}")
         return False
 
-    async def ensure_authenticated(self) -> bool:
+    async def ensure_authenticated(self, skip_initial_session_check: bool = False) -> bool:
         """
         Ensure a valid session using:
-        1. Existing session.json
+        1. Existing session.json (skipped if caller already confirmed it expired)
         2. cookie_string from configuration UI
-        3. Automated login via 2Captcha v2 API
+        3. Automated login via 2Captcha v2 API (paused if credentials were rejected)
         """
-        if self._load_session() and await self.is_session_valid():
-            logger.info("Existing session is valid")
-            return True
+        if not skip_initial_session_check:
+            if self._load_session() and await self.is_session_valid():
+                logger.info("Existing session is valid")
+                return True
 
         if self._try_bootstrap_from_config() and await self.is_session_valid():
             logger.info("Config cookies are valid")
             return True
 
         if self.twocaptcha_api_key and self.portal_username and self.portal_password:
+            if self.credentials_rejected:
+                logger.error(
+                    "Auto-login via 2Captcha is paused because diportal.sk previously rejected "
+                    "these credentials. Update portal_username/portal_password in Configuration "
+                    "to resume automatic login (preventing unnecessary 2Captcha charges)."
+                )
+                return False
             logger.info("Attempting auto-login via 2Captcha...")
             if await self._perform_auto_login():
                 return True
@@ -260,15 +307,9 @@ class ZSDISClient:
         )
         return False
 
-    async def wait_for_bootstrap_and_authenticate(self) -> bool:
-        """Block until stopped since manual cookie recovery requires a config restart."""
-        logger.info("Waiting for add-on restart with new cookie_string...")
-        while True:
-            await asyncio.sleep(3600)
-
     # ─── Auto-Login via 2Captcha v2 ───────────────────────────────────────────
 
-    async def get_twocaptcha_balance(self) -> Optional[float]:
+    async def get_twocaptcha_balance(self) -> float | None:
         """Query remaining 2Captcha account balance (USD) via JSON API v2."""
         if not self.twocaptcha_api_key:
             return None
@@ -295,14 +336,47 @@ class ZSDISClient:
             logger.warning(f"2Captcha balance check error: {e}")
             return None
 
-    async def _solve_captcha(self) -> Optional[str]:
+    async def _get_recaptcha_site_key(self) -> str:
+        """Discover the current ZSDIS reCAPTCHA sitekey from the portal page, with fallback."""
+        if self._cached_site_key:
+            return self._cached_site_key
+
+        try:
+            session = await self._get_session()
+            async with session.get(
+                f"{BASE_URL}/portal/",
+                headers={
+                    'User-Agent': USER_AGENT,
+                    'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8',
+                    'Accept-Language': 'sk-SK,sk;q=0.9,en;q=0.7',
+                },
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status == 200:
+                    html = await resp.text()
+                    for pattern in _SITEKEY_PATTERNS:
+                        match = pattern.search(html)
+                        if match:
+                            discovered = match.group(1)
+                            self._cached_site_key = discovered
+                            if discovered != ZSDIS_RECAPTCHA_SITE_KEY:
+                                logger.info("Discovered updated reCAPTCHA sitekey from portal page")
+                            return discovered
+        except Exception as e:
+            logger.debug(f"Dynamic reCAPTCHA sitekey lookup failed (using fallback): {e}")
+
+        self._cached_site_key = ZSDIS_RECAPTCHA_SITE_KEY
+        return ZSDIS_RECAPTCHA_SITE_KEY
+
+    async def _solve_captcha(self) -> str | None:
         """Solve ZSDIS invisible reCAPTCHA via the 2Captcha JSON v2 API."""
+        site_key = await self._get_recaptcha_site_key()
         create_payload = {
             "clientKey": self.twocaptcha_api_key,
             "task": {
                 "type": "RecaptchaV2TaskProxyless",
                 "websiteURL": BASE_URL,
-                "websiteKey": ZSDIS_RECAPTCHA_SITE_KEY,
+                "websiteKey": site_key,
                 "isInvisible": True,
             },
         }
@@ -386,11 +460,7 @@ class ZSDISClient:
                     login_url,
                     json=payload,
                     headers={
-                        'User-Agent': (
-                            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-                            'AppleWebKit/537.36 (KHTML, like Gecko) '
-                            'Chrome/120.0.0.0 Safari/537.36'
-                        ),
+                        'User-Agent': USER_AGENT,
                         'Accept': 'application/json, text/plain, */*',
                         'Origin': BASE_URL,
                         'Referer': f'{BASE_URL}/portal/',
@@ -405,6 +475,8 @@ class ZSDISClient:
                             self.cookies = {
                                 name: cookie.value for name, cookie in cookies.items()
                             }
+                            self.credentials_rejected = False
+                            self.last_auth_error = None
                             self._save_session()
                             logger.info("Auto-login successful, cookies extracted and saved!")
                             return True
@@ -413,6 +485,13 @@ class ZSDISClient:
                         text = await resp.text()
                         preview = text[:200].replace('\n', ' ') if text else '(empty)'
                         logger.error(f"Auto-login failed. HTTP {resp.status} — {preview}")
+                        self.last_auth_error = f"HTTP {resp.status}"
+                        if resp.status in (400, 401, 403) and 'captcha' not in text.lower():
+                            self.credentials_rejected = True
+                            logger.error(
+                                "Portal rejected the configured credentials — pausing automatic "
+                                "2Captcha retries until portal_username/portal_password change."
+                            )
         except Exception as e:
             logger.error(f"Auto-login exception: {e}")
 
@@ -420,7 +499,7 @@ class ZSDISClient:
 
     # ─── ID Discovery ─────────────────────────────────────────────────────────
 
-    async def auto_discover_ids(self) -> tuple[Optional[str], Optional[str], str]:
+    async def auto_discover_ids(self) -> tuple[str | None, str | None, str]:
         """
         Fetch metering points from the portal API and return
         (business_partner_id, delivery_point_id, business_role_id) for the first entry.
@@ -445,7 +524,7 @@ class ZSDISClient:
                     logger.error("BP discovery: no business partners returned")
                     return None, None, 'KZ'
 
-                bp_id: Optional[str] = None
+                bp_id: str | None = None
                 bp_role = 'KZ'
                 for bp in bps:
                     if bp.get('businessPartnerId'):
@@ -565,7 +644,7 @@ class ZSDISClient:
     async def fetch_day(
         self,
         target_date: date,
-        hdo_nt_intervals: Optional[list] = None,
+        hdo_nt_intervals: list | None = None,
         skip_session_check: bool = False,
     ) -> dict:
         """
@@ -615,7 +694,7 @@ class ZSDISClient:
                         logger.warning(
                             f"HTTP {resp.status} fetching {date_str} — attempting re-authentication..."
                         )
-                        if await self.ensure_authenticated():
+                        if await self.ensure_authenticated(skip_initial_session_check=True):
                             continue
                         return {}
 
@@ -638,7 +717,7 @@ class ZSDISClient:
         self,
         data: dict,
         target_date: date,
-        hdo_nt_intervals: Optional[list] = None,
+        hdo_nt_intervals: list | None = None,
     ) -> dict:
         """
         Parse raw JSON API response into daily totals and 15-minute intervals.
@@ -726,17 +805,26 @@ class ZSDISClient:
 
         try:
             session = await self._get_session()
-            async with session.post(
-                MONTHLY_CONSUMPTION_API,
-                headers=self._base_headers(),
-                json=payload,
-                allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=20),
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json(content_type=None)
-                    return data.get('data', {}).get('consumptionHistory', [])
-                logger.warning(f"Monthly consumption fetch failed: HTTP {resp.status}")
+            for attempt in range(2):
+                async with session.post(
+                    MONTHLY_CONSUMPTION_API,
+                    headers=self._base_headers(),
+                    json=payload,
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=20),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        return data.get('data', {}).get('consumptionHistory', [])
+                    if resp.status in (302, 401, 403, 405) and attempt == 0:
+                        logger.warning(
+                            f"HTTP {resp.status} fetching monthly consumption — re-authenticating..."
+                        )
+                        if await self.ensure_authenticated(skip_initial_session_check=True):
+                            continue
+                        return []
+                    logger.warning(f"Monthly consumption fetch failed: HTTP {resp.status}")
+                    return []
         except Exception as e:
             logger.error(f"Error fetching monthly consumption: {e}")
 
@@ -746,17 +834,21 @@ class ZSDISClient:
         self,
         from_date: date,
         to_date: date,
-        hdo_nt_intervals: Optional[list] = None,
+        hdo_nt_intervals: list | None = None,
+        stop_event: asyncio.Event | None = None,
     ) -> list:
-        """Fetch data for a date range (for historical import). Rate-limited."""
+        """Fetch data for a date range (for historical import). Rate-limited & interruptible."""
         if not await self.is_session_valid():
-            if not await self.ensure_authenticated():
+            if not await self.ensure_authenticated(skip_initial_session_check=True):
                 logger.error("Cannot fetch range — authentication failed")
                 return []
 
         results = []
         current = from_date
         while current <= to_date:
+            if stop_event and stop_event.is_set():
+                logger.info("Stopping range fetch due to shutdown signal")
+                break
             data = await self.fetch_day(
                 current,
                 hdo_nt_intervals,
@@ -771,7 +863,15 @@ class ZSDISClient:
             else:
                 logger.debug(f"  {current}: no data / zero")
             current += timedelta(days=1)
-            await asyncio.sleep(1.5)
+            if current <= to_date:
+                if stop_event is not None:
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=1.5)
+                        break
+                    except TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(1.5)
         return results
 
 

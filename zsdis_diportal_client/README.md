@@ -11,7 +11,7 @@ Tento Home Assistant doplnok (app) automaticky sťahuje dennú spotrebu elektrin
 ### Čo doplnok poskytuje
 - **Hodinové štatistiky pre Energy Dashboard** — spotreba (`zsdis_diportal:consumption_total`, `zsdis_diportal:consumption_vt`, `zsdis_diportal:consumption_nt`) aj náklady v EUR (`zsdis_diportal:cost_total`, `zsdis_diportal:cost_vt`, `zsdis_diportal:cost_nt`) vrátane historického backfillu.
 - **Rozdelenie VT / NT s lokálnou cache** — 15-minútové dáta rozdelené podľa živého HDO rozvrhu zo stránky `www.zsdis.sk`, s automatickou zálohou v `/data/hdo_cache.json` pri výpadku webu.
-- **Senzory spotreby a 2Captcha kreditu** — `sensor.zsdis_yesterday_*`, `sensor.zsdis_monthly_consumption` a `sensor.zsdis_twocaptcha_balance` (USD zostatok s upozornením pod `$0.50`).
+- **Senzory spotreby, ceny a 2Captcha kreditu** — `sensor.zsdis_yesterday_*`, `sensor.zsdis_monthly_consumption` (s atribútmi fakturačného obdobia), `sensor.zsdis_current_month_consumption` (aktuálny mesiac MTD), `sensor.zsdis_current_price` (`€/kWh`) a `sensor.zsdis_twocaptcha_balance` (USD zostatok s nastaviteľným upozornením).
 - **HDO pomocníci a aktuálna tarifa** — `sensor.zsdis_current_tariff`, `schedule.zsdis_nt_schedule` a `schedule.zsdis_water_heater_schedule`.
 - **Automatické zotavenie a upozornenia v HA** — štartovací retry s exponenciálnym odstupom (`1m → 5m → 15m → 60m`), automatické overovanie neúplných dní (`< 92` intervalov až 7 dní dozadu) a persistentné notifikácie v HA (`zsdis_diportal_auth`, `zsdis_diportal_fetch`, `zsdis_diportal_twocaptcha_balance`).
 - **Okamžitý ručný sync** — možnosť spustiť synchronizáciu kedykoľvek cez HA udalosť `zsdis_diportal_sync` bez reštartu doplnku.
@@ -48,7 +48,7 @@ script:
       - event: zsdis_diportal_sync
 ```
 
-- **Zmena cien taríf:** Pri zmene cenníka dodávateľa uprav `tariff_high_rate` / `tariff_low_rate` v konfigurácii **bez** zapínania `force_reimport` — doterajšia história si zachová pôvodné náklady a nové dni sa už spočítajú podľa novej sadzby.
+- **Zmena cien taríf & offline prepočet:** Pri zmene cenníka stačí upraviť `tariff_high_rate` / `tariff_low_rate` **bez** zapínania `force_reimport`. Ak chceš spätne prepočítať historické náklady (alebo definovať ceny pre rôzne roky), použi voliteľný zoznam `tariff_history` vo formáte `RRRR-MM-DD:VT:NT` a prepínač `recalculate_costs: true` (prípadne udalosť `zsdis_diportal_recalculate_costs`) — prepočet prebehne lokálne z HA Recordera bez volania `diportal.sk`.
 
 ### Nastavenie Energy Dashboardu
 
@@ -70,7 +70,7 @@ This Home Assistant App automatically fetches your daily energy consumption and 
 It tracks and provides:
 - **Hourly Energy Dashboard statistics** — consumption (`zsdis_diportal:consumption_total`, `zsdis_diportal:consumption_vt`, `zsdis_diportal:consumption_nt`) and EUR cost (`zsdis_diportal:cost_total`, `zsdis_diportal:cost_vt`, `zsdis_diportal:cost_nt`) backfilled directly into HA Recorder
 - **VT/NT split with disk cache fallback** — high and low tariff consumption derived from your live ZSDIS HDO schedule, persisted to `/data/hdo_cache.json` if `www.zsdis.sk` is unreachable
-- **Daily, monthly & 2Captcha balance sensors** — `sensor.zsdis_yesterday_*`, `sensor.zsdis_monthly_consumption`, and `sensor.zsdis_twocaptcha_balance` (USD, with low-balance warning below `$0.50`)
+- **Daily, monthly, price & 2Captcha balance sensors** — `sensor.zsdis_yesterday_*`, `sensor.zsdis_monthly_consumption` (with billing period attributes), `sensor.zsdis_current_month_consumption` (month-to-date), `sensor.zsdis_current_price` (`EUR/kWh`), and `sensor.zsdis_twocaptcha_balance` (USD, with configurable low-balance threshold)
 - **HDO Tariff Status & Schedule Helpers** — `sensor.zsdis_current_tariff`, `schedule.zsdis_nt_schedule`, and `schedule.zsdis_water_heater_schedule`
 - **Outage resilience & alerts** — startup authentication backoff (`1m → 5m → 15m → 60m`), automatic re-checks for incomplete days (`< 92` intervals within 7 days), and Home Assistant persistent notifications (`zsdis_diportal_auth`, `zsdis_diportal_fetch`, `zsdis_diportal_twocaptcha_balance`)
 - **On-demand manual sync** — fire the `zsdis_diportal_sync` Home Assistant event anytime to trigger an immediate sync without restarting the app
@@ -118,6 +118,9 @@ You can configure *either* or *both*. If both are configured, the app prioritize
 | `hdo_water_heater` | *(blank)* | Optional boiler/water heater HDO code |
 | `tariff_high_rate` | `0.18` | High tariff price in €/kWh |
 | `tariff_low_rate` | `0.12` | Low tariff price in €/kWh |
+| `tariff_history` | `[]` | Optional dated tariff periods (`YYYY-MM-DD:VT:NT`, e.g. `2025-01-01:0.18:0.12`) |
+| `recalculate_costs` | `false` | Recalculate `zsdis_diportal:cost_*` offline from HA Recorder on startup (auto-resets to `false`) |
+| `twocaptcha_low_balance_threshold` | `0.5` | USD threshold for low-balance notifications (`0` disables) |
 | `update_hour` | *(random 4–12)* | Optional hour (`0–23`, Bratislava time); leave empty to pick a random hour in `4–12` |
 | `randomise_run_minute` | `true` | Pick a random minute (`1–59`) within `update_hour` |
 | `historical_import` | `true` | Download history into HA Statistics on first start |
@@ -151,7 +154,7 @@ script:
       - event: zsdis_diportal_sync
 ```
 
-- **Updating tariff prices:** When your electricity supplier changes rates, simply update `tariff_high_rate` / `tariff_low_rate` in Configuration **without** enabling `force_reimport` — past history keeps the old rates while new days use the updated prices.
+- **Updating tariff prices & offline recalculation:** For a simple forward-only change, update `tariff_high_rate` / `tariff_low_rate` **without** enabling `force_reimport`. To track multi-year tariff changes or retroactively recalculate `zsdis_diportal:cost_*` locally from existing HA Recorder consumption data (zero `diportal.sk` / 2Captcha calls), configure `tariff_history` (`YYYY-MM-DD:VT:NT`) and toggle `recalculate_costs: true` or fire the `zsdis_diportal_recalculate_costs` event.
 
 See also: [DOCS.md](./DOCS.md) | [CHANGELOG.md](./CHANGELOG.md) | [ROADMAP.md](./ROADMAP.md)
 

@@ -24,7 +24,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r zsdis_diportal_client/requirements.txt pytest pytest-asyncio pyyaml tzdata
+          pip install -r zsdis_diportal_client/requirements.txt pytest pytest-asyncio pyyaml tzdata ruff
 
       - name: Validate add-on metadata, assets, and translations
         run: |
@@ -74,6 +74,9 @@ jobs:
                   assert not match, f"Forbidden pattern {match.group(0)!r} found in {path}"
           print("Static security and deprecation check PASSED.")
           EOF
+
+      - name: Lint with ruff
+        run: ruff check zsdis_diportal_client tests
 
       - name: Run unit tests
         run: pytest -v

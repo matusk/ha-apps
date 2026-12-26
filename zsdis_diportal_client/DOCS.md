@@ -46,6 +46,9 @@ Fetches daily 15-minute electricity consumption from [ZSDIS diportal.sk](https:/
 | `hdo_water_heater` | *(blank)* | Optional boiler/water heater HDO code (e.g. `246`) |
 | `tariff_high_rate` | `0.18` | High tariff (VT) rate in €/kWh |
 | `tariff_low_rate` | `0.12` | Low tariff (NT) rate in €/kWh |
+| `tariff_history` | `[]` | Optional list of dated tariff periods (`YYYY-MM-DD:VT:NT`, e.g. `2025-01-01:0.18:0.12`) |
+| `recalculate_costs` | `false` | Recalculate `zsdis_diportal:cost_*` offline from Recorder kWh stats on startup (auto-resets to `false`) |
+| `twocaptcha_low_balance_threshold` | `0.5` | USD threshold for low-balance persistent notifications (`0` disables) |
 | `update_hour` | *(random 4–12)* | Optional hour (`0–23`, Bratislava time). Leave blank for a random hour in `4–12`. |
 | `randomise_run_minute` | `true` | Pick a random minute (`1–59`) within `update_hour` |
 | `historical_import` | `true` | Backfill historical data on startup |
@@ -85,8 +88,10 @@ This app publishes **external statistics** directly into the Home Assistant Reco
 | `sensor.zsdis_yesterday_vt` | Yesterday's VT kWh snapshot |
 | `sensor.zsdis_yesterday_nt` | Yesterday's NT kWh snapshot |
 | `sensor.zsdis_yesterday_cost` | Yesterday's estimated cost in EUR |
-| `sensor.zsdis_monthly_consumption` | Most recent billed monthly consumption in kWh |
+| `sensor.zsdis_monthly_consumption` | Most recent billed monthly consumption in kWh (with billing period attributes) |
+| `sensor.zsdis_current_month_consumption` | Month-to-date consumption in kWh computed from Recorder statistics |
 | `sensor.zsdis_current_tariff` | Current tariff (`high` / `low`) based on HDO schedule |
+| `sensor.zsdis_current_price` | Current electricity price (`EUR/kWh`) based on active VT/NT tariff |
 | `sensor.zsdis_twocaptcha_balance` | Remaining 2Captcha account balance in USD *(when `twocaptcha_api_key` is configured)* |
 | `sensor.zsdis_last_sync` | Timestamp of last successful sync |
 | `schedule.zsdis_nt_schedule` | Synced primary HDO schedule helper |
@@ -102,7 +107,7 @@ The app publishes actionable persistent notifications in Home Assistant and auto
 |---|---|---|
 | `zsdis_diportal_auth` | Startup authentication fails or all 3 daily re-auth attempts fail | Authentication succeeds |
 | `zsdis_diportal_fetch` | All 3 daily data fetch attempts fail | Next fetch succeeds or data is already up to date |
-| `zsdis_diportal_twocaptcha_balance` | 2Captcha balance drops below `$0.50` USD | Balance reaches `$0.50` USD or higher |
+| `zsdis_diportal_twocaptcha_balance` | 2Captcha balance drops below `twocaptcha_low_balance_threshold` (default `$0.50` USD) | Balance reaches or exceeds the threshold |
 
 ### Manual On-Demand Sync (`zsdis_diportal_sync`)
 
@@ -118,9 +123,10 @@ script:
 
 You can bind `script.zsdis_sync_now` to any dashboard button's `tap_action`. Manual syncs update sensors and statistics immediately without skipping the next scheduled daily run.
 
-### Updating Tariff Prices
+### Updating Tariff Prices & Offline Cost Recalculation
 
-When your supplier changes electricity rates, update `tariff_high_rate` and `tariff_low_rate` in Configuration **without** enabling `force_reimport`. Past days keep their original cost statistics while new days use the updated prices.
+- **Simple forward-only price change:** Update `tariff_high_rate` and `tariff_low_rate` in Configuration **without** enabling `force_reimport`. Past days keep their original cost statistics while new days use the updated prices.
+- **Historical tariff periods & offline recalculation:** Add dated entries to `tariff_history` in the format `YYYY-MM-DD:VT:NT` (for example `2024-01-01:0.19:0.13`, `2026-01-01:0.18:0.12`). Dates earlier than the first entry fall back to `tariff_high_rate`/`tariff_low_rate`. To retroactively recalculate all `zsdis_diportal:cost_*` statistics locally from existing HA Recorder `consumption_vt`/`consumption_nt` data (without contacting `diportal.sk` or using 2Captcha), either toggle `recalculate_costs: true` and restart, or fire the `zsdis_diportal_recalculate_costs` Home Assistant event.
 
 ## Troubleshooting
 

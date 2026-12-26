@@ -7,12 +7,9 @@ and external statistics via the HA Supervisor REST and WebSocket APIs.
 import asyncio
 import logging
 import os
-import urllib.parse
-from datetime import date, datetime, time, timedelta, timezone
-from typing import Optional
+from datetime import UTC, date, datetime, time, timedelta
 
 import aiohttp
-
 from hdo_parser import get_slovak_tz
 
 logger = logging.getLogger(__name__)
@@ -22,6 +19,7 @@ HA_WS_URL = 'ws://supervisor/core/api/websocket'
 
 STATISTICS_CHUNK_SIZE = 2000
 SYNC_EVENT_NAME = 'zsdis_diportal_sync'
+RECALCULATE_COSTS_EVENT_NAME = 'zsdis_diportal_recalculate_costs'
 
 STATISTIC_CONFIG = {
     'total_kwh': {
@@ -69,17 +67,24 @@ STATISTIC_CONFIG = {
 }
 
 
-def _local_hour_to_utc(date_str: str, hour_int: int) -> datetime:
-    """Convert a local Europe/Bratislava date + hour into a UTC datetime."""
+def _local_hour_to_utc(date_str: str, hour_int: int, fold: int = 0) -> datetime:
+    """Convert a local Europe/Bratislava date + hour into a UTC datetime (DST-aware)."""
     tz = get_slovak_tz()
     base_date = date.fromisoformat(date_str)
     if hour_int >= 24:
         base_date += timedelta(days=hour_int // 24)
         hour_int = hour_int % 24
     local_dt = datetime(
-        base_date.year, base_date.month, base_date.day, hour_int, 0, 0, tzinfo=tz
+        base_date.year,
+        base_date.month,
+        base_date.day,
+        hour_int,
+        0,
+        0,
+        fold=fold,
+        tzinfo=tz,
     )
-    return local_dt.astimezone(timezone.utc)
+    return local_dt.astimezone(UTC)
 
 
 def _day_start_utc(date_str: str) -> datetime:
@@ -115,18 +120,75 @@ def _format_schedule_intervals(intervals: list[tuple[time, time]]) -> list[dict[
     return formatted
 
 
-def _parse_stat_start_utc(raw_start) -> Optional[datetime]:
+def _parse_schedule_blocks(blocks: list[dict]) -> list[tuple[time, time]]:
+    """
+    Convert HA schedule helper day entries ({'from': 'HH:MM:SS', 'to': 'HH:MM:SS'})
+    into (start_time, end_time) tuples, merging split midnight overnight pairs.
+    """
+    raw_pairs: list[tuple[time, time, bool]] = []
+    for entry in blocks or []:
+        if not isinstance(entry, dict):
+            continue
+        raw_from = str(entry.get('from', '') or '').strip()
+        raw_to = str(entry.get('to', '') or '').strip()
+        if not raw_from or not raw_to:
+            continue
+        try:
+            start_parts = [int(p) for p in raw_from.split(':')]
+            start_t = time(start_parts[0], start_parts[1])
+            if raw_to.startswith('24:00'):
+                end_t = time(0, 0)
+                ends_at_midnight = True
+            else:
+                end_parts = [int(p) for p in raw_to.split(':')]
+                end_t = time(end_parts[0], end_parts[1])
+                ends_at_midnight = False
+            raw_pairs.append((start_t, end_t, ends_at_midnight))
+        except (ValueError, IndexError):
+            continue
+
+    if not raw_pairs:
+        return []
+
+    midnight_start_idx = next(
+        (i for i, (s, e, end_mid) in enumerate(raw_pairs) if s == time(0, 0) and not end_mid),
+        None,
+    )
+    midnight_end_idx = next(
+        (i for i, (s, e, end_mid) in enumerate(raw_pairs) if end_mid and s != time(0, 0)),
+        None,
+    )
+
+    merged: list[tuple[time, time]] = []
+    if (
+        midnight_start_idx is not None
+        and midnight_end_idx is not None
+        and midnight_start_idx != midnight_end_idx
+    ):
+        for i, (s, e, _end_mid) in enumerate(raw_pairs):
+            if i == midnight_end_idx:
+                merged.append((s, raw_pairs[midnight_start_idx][1]))
+            elif i == midnight_start_idx:
+                continue
+            else:
+                merged.append((s, e))
+        return merged
+
+    return [(s, e) for s, e, _ in raw_pairs]
+
+
+def _parse_stat_start_utc(raw_start) -> datetime | None:
     """Parse recorder statistic 'start' (epoch ms or ISO string) into UTC datetime."""
     if isinstance(raw_start, (int, float)):
         # HA recorder WS returns milliseconds since epoch
         seconds = raw_start / 1000.0 if raw_start > 1e11 else raw_start
-        return datetime.fromtimestamp(seconds, tz=timezone.utc)
+        return datetime.fromtimestamp(seconds, tz=UTC)
     if isinstance(raw_start, str):
         try:
             dt = datetime.fromisoformat(raw_start)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(timezone.utc)
+                dt = dt.replace(tzinfo=UTC)
+            return dt.astimezone(UTC)
         except ValueError:
             return None
     return None
@@ -167,12 +229,70 @@ def _compute_interval_value(
     return kwh
 
 
+def parse_tariff_history(
+    entries: list[str] | None,
+) -> list[tuple[date, float, float]]:
+    """
+    Parse dated tariff entries ('YYYY-MM-DD:HIGH:LOW') into a sorted list of
+    (effective_date, high_rate, low_rate) tuples. Duplicate dates keep the last value.
+    """
+    if not entries:
+        return []
+
+    by_date: dict[date, tuple[float, float]] = {}
+    for raw in entries:
+        text = str(raw or '').strip()
+        if not text:
+            continue
+        parts = text.split(':')
+        if len(parts) != 3:
+            logger.warning(f"Ignoring invalid tariff_history entry {text!r} (expected YYYY-MM-DD:HIGH:LOW)")
+            continue
+        try:
+            eff_date = date.fromisoformat(parts[0].strip())
+            high = float(parts[1].strip())
+            low = float(parts[2].strip())
+            if high < 0 or low < 0:
+                raise ValueError("negative rate")
+            by_date[eff_date] = (high, low)
+        except ValueError:
+            logger.warning(f"Ignoring invalid tariff_history entry {text!r}")
+            continue
+
+    return [(d, rates[0], rates[1]) for d, rates in sorted(by_date.items())]
+
+
+def resolve_tariff_rates(
+    target_date: date,
+    default_high: float,
+    default_low: float,
+    tariff_history: list[tuple[date, float, float]] | None = None,
+) -> tuple[float, float]:
+    """
+    Return the (high_rate, low_rate) applicable on *target_date*.
+
+    Uses the latest entry in *tariff_history* with effective_date <= target_date,
+    falling back to (default_high, default_low) if none matches.
+    """
+    if not tariff_history:
+        return default_high, default_low
+
+    matched_high, matched_low = default_high, default_low
+    for eff_date, high, low in tariff_history:
+        if eff_date <= target_date:
+            matched_high, matched_low = high, low
+        else:
+            break
+    return matched_high, matched_low
+
+
 def _build_hourly_stats(
     daily_records: list[dict],
     field: str,
     base_sum: float = 0.0,
     tariff_high_rate: float = 0.0,
     tariff_low_rate: float = 0.0,
+    tariff_history: list[tuple[date, float, float]] | None = None,
 ) -> list[dict]:
     """
     Build chronological hourly recorder statistics in UTC from daily records.
@@ -185,27 +305,39 @@ def _build_hourly_stats(
 
     for record in sorted(daily_records, key=lambda r: r['date']):
         date_str = record['date']
+        rec_date = date.fromisoformat(date_str)
+        day_high, day_low = resolve_tariff_rates(
+            rec_date, tariff_high_rate, tariff_low_rate, tariff_history
+        )
         intervals = record.get('intervals')
         if not intervals:
-            val = _compute_record_value(record, field, tariff_high_rate, tariff_low_rate)
+            val = _compute_record_value(record, field, day_high, day_low)
             utc_start = _day_start_utc(date_str)
             utc_hourly_sums[utc_start] = utc_hourly_sums.get(utc_start, 0.0) + val
             continue
 
+        seen_slots: set[tuple[int, int]] = set()
         for iv in intervals:
             kwh = float(iv.get('kwh', 0) or 0)
             is_nt = bool(iv.get('is_nt', False))
             val = _compute_interval_value(
-                kwh, is_nt, field, tariff_high_rate, tariff_low_rate
+                kwh, is_nt, field, day_high, day_low
             )
 
             time_str = iv.get('measuredAt') or '00:00:00'
+            parts = time_str.split(':')
             try:
-                hour_int = int(time_str.split(':')[0])
+                hour_int = int(parts[0])
+                minute_int = int(parts[1]) if len(parts) > 1 else 0
             except ValueError:
                 hour_int = 0
+                minute_int = 0
 
-            utc_start = _local_hour_to_utc(date_str, hour_int)
+            slot_key = (hour_int, minute_int)
+            fold = 1 if slot_key in seen_slots else 0
+            seen_slots.add(slot_key)
+
+            utc_start = _local_hour_to_utc(date_str, hour_int, fold=fold)
             utc_hourly_sums[utc_start] = utc_hourly_sums.get(utc_start, 0.0) + val
 
     stats: list[dict] = []
@@ -229,7 +361,7 @@ class HomeAssistantIntegration:
         self.base_url = HA_BASE
         if not self.token:
             logger.warning("SUPERVISOR_TOKEN not set — HA API calls will fail")
-        self._session: Optional[aiohttp.ClientSession] = None
+        self._session: aiohttp.ClientSession | None = None
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -250,8 +382,8 @@ class HomeAssistantIntegration:
             await self._session.close()
             self._session = None
 
-    async def disable_force_reimport(self) -> bool:
-        """Set force_reimport to false via the Supervisor API so the app does not loop."""
+    async def _set_addon_option(self, option_name: str, value) -> bool:
+        """Update a single add-on option via the Supervisor API."""
         url = 'http://supervisor/addons/self/options'
         info_url = 'http://supervisor/addons/self/info'
         try:
@@ -262,7 +394,7 @@ class HomeAssistantIntegration:
                 data = await resp.json()
                 current_options = data.get('data', {}).get('options', {})
 
-            current_options['force_reimport'] = False
+            current_options[option_name] = value
             payload = {"options": current_options}
 
             async with session.post(url, headers=self._headers, json=payload) as resp:
@@ -274,6 +406,14 @@ class HomeAssistantIntegration:
         except Exception as e:
             logger.error(f"Supervisor API connection error: {e}")
             return False
+
+    async def disable_force_reimport(self) -> bool:
+        """Set force_reimport to false via the Supervisor API so the app does not loop."""
+        return await self._set_addon_option('force_reimport', False)
+
+    async def disable_recalculate_costs(self) -> bool:
+        """Set recalculate_costs to false via the Supervisor API after recalculation."""
+        return await self._set_addon_option('recalculate_costs', False)
 
     async def _post(self, path: str, payload: dict) -> bool:
         """POST to HA Core REST API."""
@@ -290,7 +430,7 @@ class HomeAssistantIntegration:
             logger.error(f"HA API connection error ({url}): {e}")
             return False
 
-    async def _get(self, path: str, quiet_404: bool = False) -> Optional[dict]:
+    async def _get(self, path: str, quiet_404: bool = False) -> dict | None:
         """GET from HA Core REST API. Returns parsed JSON or None on error."""
         url = f'{self.base_url}{path}'
         try:
@@ -318,7 +458,7 @@ class HomeAssistantIntegration:
         self,
         entity_id: str,
         state,
-        attributes: Optional[dict] = None,
+        attributes: dict | None = None,
     ) -> bool:
         """Set a sensor state in HA via the States API."""
         payload: dict = {'state': str(state)}
@@ -360,7 +500,7 @@ class HomeAssistantIntegration:
         """Publish the 2Captcha account balance sensor in Home Assistant."""
         if not self.token:
             return False
-        ts = datetime.now(tz=timezone.utc).isoformat()
+        ts = datetime.now(tz=UTC).isoformat()
         return await self.set_state(
             'sensor.zsdis_twocaptcha_balance',
             round(balance_usd, 2),
@@ -380,7 +520,7 @@ class HomeAssistantIntegration:
         name: str,
         icon: str,
         intervals: list[tuple[time, time]],
-    ) -> Optional[str]:
+    ) -> str | None:
         """
         Connect to HA WebSocket API to create or update a schedule helper.
         Returns the entity_id of the helper, or None on failure.
@@ -444,7 +584,7 @@ class HomeAssistantIntegration:
             logger.error(f"Error syncing schedule helper {name}: {e}")
             return None
 
-    async def get_schedule_state(self, entity_id: str) -> Optional[str]:
+    async def get_schedule_state(self, entity_id: str) -> str | None:
         if not entity_id:
             return None
         data = await self._get(f'/api/states/{entity_id}')
@@ -456,71 +596,86 @@ class HomeAssistantIntegration:
             return None
         return state
 
-    async def get_schedule_intervals(self, entity_id: str) -> list[tuple[time, time]]:
-        if not entity_id:
+    async def get_schedule_intervals(
+        self,
+        entity_id: str,
+        target_date: date | None = None,
+    ) -> list[tuple[time, time]]:
+        """
+        Read canonical schedule blocks directly from Home Assistant WebSocket `schedule/list`
+        (immune to Recorder history gaps and HA restarts).
+        """
+        if not entity_id or not self.token:
             return []
 
-        end_time = datetime.now(tz=timezone.utc)
-        start_time = end_time - timedelta(hours=25)
+        day_key = (target_date or datetime.now(tz=get_slovak_tz()).date()).strftime('%A').lower()
 
-        path = (
-            f'/api/history/period/{urllib.parse.quote(start_time.isoformat())}'
-            f'?filter_entity_id={entity_id}'
-            f'&end_time={urllib.parse.quote(end_time.isoformat())}'
-            f'&minimal_response=true'
-            f'&no_attributes=true'
-        )
+        try:
+            session = await self._get_session()
+            async with session.ws_connect(HA_WS_URL) as ws:
+                await ws.receive_json()
+                await ws.send_json({"type": "auth", "access_token": self.token})
+                msg = await ws.receive_json()
+                if msg.get('type') != 'auth_ok':
+                    logger.error(f"WS auth failed reading schedule {entity_id}: {msg}")
+                    return []
 
-        data = await self._get(path)
-        if not data or not isinstance(data, list) or not data[0]:
-            logger.warning(f"No history found for schedule entity {entity_id!r}.")
-            return []
+                await ws.send_json({"id": 1, "type": "schedule/list"})
+                resp = await ws.receive_json()
+                items = resp.get('result') or []
 
-        records = data[0]
-        transitions: list[tuple[str, time]] = []
-        tz = get_slovak_tz()
-        for record in records:
-            state = record.get('state')
-            last_changed = record.get('last_changed')
-            if state not in ('on', 'off') or not last_changed:
-                continue
-            try:
-                dt = datetime.fromisoformat(last_changed)
-                local_time = dt.astimezone(tz).time().replace(second=0, microsecond=0)
-                transitions.append((state, local_time))
-            except (ValueError, TypeError):
-                continue
+                for item in items:
+                    item_id = item.get('id', '')
+                    if entity_id in (item_id, f"schedule.{item_id}"):
+                        blocks = item.get(day_key) or item.get('monday') or []
+                        return _parse_schedule_blocks(blocks)
+        except Exception as e:
+            logger.warning(f"Failed to read schedule helper {entity_id!r} via WS: {e}")
 
-        if not transitions:
-            return []
+        return []
 
-        intervals: list[tuple[time, time]] = []
-        on_start: Optional[time] = None
+    async def get_current_month_consumption(self, as_of_date: date) -> float | None:
+        """
+        Compute month-to-date consumption (kWh) from HA Recorder external statistics
+        (`zsdis_diportal:consumption_total`) for the calendar month of *as_of_date*.
+        """
+        if not self.token:
+            return None
 
-        for state, t in transitions:
-            if state == 'on' and on_start is None:
-                on_start = t
-            elif state == 'off' and on_start is not None:
-                intervals.append((on_start, t))
-                on_start = None
+        month_start_str = f"{as_of_date.year:04d}-{as_of_date.month:02d}-01"
+        next_day_str = str(as_of_date + timedelta(days=1))
+        start_utc = _day_start_utc(month_start_str)
+        end_utc = _day_start_utc(next_day_str)
+        sid = STATISTIC_CONFIG['total_kwh']['statistic_id']
 
-        if on_start is not None:
-            current_data = await self._get(f'/api/states/{entity_id}')
-            if current_data:
-                next_event_str = current_data.get('attributes', {}).get('next_event')
-                if next_event_str:
-                    try:
-                        next_event = (
-                            datetime.fromisoformat(next_event_str)
-                            .astimezone(tz)
-                            .time()
-                            .replace(second=0, microsecond=0)
-                        )
-                        intervals.append((on_start, next_event))
-                    except (ValueError, TypeError):
-                        pass
+        try:
+            session = await self._get_session()
+            async with session.ws_connect(HA_WS_URL) as ws:
+                await ws.receive_json()
+                await ws.send_json({"type": "auth", "access_token": self.token})
+                msg = await ws.receive_json()
+                if msg.get('type') != 'auth_ok':
+                    logger.warning(f"WS auth failed reading MTD stats: {msg}")
+                    return None
 
-        return intervals
+                await ws.send_json({
+                    'id': 1,
+                    'type': 'recorder/statistics_during_period',
+                    'start_time': start_utc.isoformat(),
+                    'end_time': end_utc.isoformat(),
+                    'statistic_ids': [sid],
+                    'period': 'day',
+                    'types': ['change'],
+                })
+                resp = await ws.receive_json()
+                rows = (resp.get('result') or {}).get(sid) or []
+                if not rows:
+                    return None
+                total = sum(float(r.get('change') or 0.0) for r in rows)
+                return round(total, 3)
+        except Exception as e:
+            logger.warning(f"Failed to query current month consumption: {e}")
+            return None
 
     # ─── Energy sensors ───────────────────────────────────────────────────────
 
@@ -531,9 +686,12 @@ class HomeAssistantIntegration:
         vt_kwh: float,
         nt_kwh: float,
         cost_eur: float,
-        monthly_kwh: Optional[float],
+        monthly_kwh: float | None,
         tariff_high_rate: float,
         tariff_low_rate: float,
+        monthly_meta: dict | None = None,
+        current_month_kwh: float | None = None,
+        current_month_label: str | None = None,
     ) -> bool:
         """
         Publish daily snapshot energy sensors.
@@ -543,7 +701,7 @@ class HomeAssistantIntegration:
         computing negative deltas. Long-term Energy Dashboard history is stored in
         external statistics (zsdis_diportal:consumption_*).
         """
-        ts = datetime.now(tz=timezone.utc).isoformat()
+        ts = datetime.now(tz=UTC).isoformat()
         success = True
 
         sensors = [
@@ -617,16 +775,39 @@ class HomeAssistantIntegration:
         ]
 
         if monthly_kwh is not None:
+            monthly_attrs: dict = {
+                'friendly_name': 'ZSDIS Monthly Consumption',
+                'unit_of_measurement': 'kWh',
+                'device_class': 'energy',
+                'icon': 'mdi:calendar-month',
+                'last_update': ts,
+            }
+            if monthly_meta:
+                for k, v in monthly_meta.items():
+                    if v is not None and v != '':
+                        monthly_attrs[k] = v
             sensors.append((
                 'sensor.zsdis_monthly_consumption',
                 round(monthly_kwh, 3),
-                {
-                    'friendly_name': 'ZSDIS Monthly Consumption',
-                    'unit_of_measurement': 'kWh',
-                    'device_class': 'energy',
-                    'icon': 'mdi:calendar-month',
-                    'last_update': ts,
-                },
+                monthly_attrs,
+            ))
+
+        if current_month_kwh is not None:
+            mtd_attrs: dict = {
+                'friendly_name': 'ZSDIS Current Month Consumption',
+                'unit_of_measurement': 'kWh',
+                'device_class': 'energy',
+                'icon': 'mdi:calendar-today',
+                'data_date': date_str,
+                'last_update': ts,
+                'source': 'zsdis_diportal_recorder',
+            }
+            if current_month_label:
+                mtd_attrs['month'] = current_month_label
+            sensors.append((
+                'sensor.zsdis_current_month_consumption',
+                round(current_month_kwh, 3),
+                mtd_attrs,
             ))
 
         for entity_id, state, attrs in sensors:
@@ -641,9 +822,11 @@ class HomeAssistantIntegration:
         next_switch: str,
         hdo_primary_active: bool,
         primary_code: str,
+        tariff_high_rate: float | None = None,
+        tariff_low_rate: float | None = None,
     ) -> bool:
-        """Publish HDO-based tariff sensor."""
-        ts = datetime.now(tz=timezone.utc).isoformat()
+        """Publish HDO-based tariff and current electricity price sensors."""
+        ts = datetime.now(tz=UTC).isoformat()
         success = True
 
         if primary_code:
@@ -665,6 +848,26 @@ class HomeAssistantIntegration:
             )
             success = success and ok
 
+        if tariff_high_rate is not None:
+            low_rate = tariff_low_rate if tariff_low_rate is not None else tariff_high_rate
+            effective_tariff = current_tariff if primary_code else 'high'
+            active_price = low_rate if effective_tariff == 'low' else tariff_high_rate
+            ok_price = await self.set_state(
+                'sensor.zsdis_current_price',
+                round(float(active_price), 4),
+                {
+                    'friendly_name': 'ZSDIS Current Price',
+                    'unit_of_measurement': 'EUR/kWh',
+                    'device_class': 'monetary',
+                    'icon': 'mdi:currency-eur',
+                    'tariff': effective_tariff,
+                    'high_rate_eur': round(float(tariff_high_rate), 4),
+                    'low_rate_eur': round(float(low_rate), 4),
+                    'last_update': ts,
+                },
+            )
+            success = success and ok_price
+
         return success
 
     async def listen_for_sync_events(
@@ -673,10 +876,14 @@ class HomeAssistantIntegration:
         stop_event: asyncio.Event,
         event_type: str = SYNC_EVENT_NAME,
         reconnect_delay: float = 15.0,
+        recalculate_event: asyncio.Event | None = None,
+        recalculate_event_type: str = RECALCULATE_COSTS_EVENT_NAME,
     ) -> None:
         """
-        Subscribe to a Home Assistant custom event via WebSocket and set *sync_event*
-        whenever the event is fired, waking up the daily loop for an immediate sync.
+        Subscribe to Home Assistant custom events via WebSocket:
+        - *event_type* (default `zsdis_diportal_sync`) sets *sync_event*.
+        - *recalculate_event_type* (default `zsdis_diportal_recalculate_costs`) sets
+          *recalculate_event* when provided.
         """
         if not self.token:
             return
@@ -702,23 +909,43 @@ class HomeAssistantIntegration:
                         logger.warning(f"WS event subscription failed: {sub_resp}")
                         raise RuntimeError("WS subscribe failed")
 
+                    if recalculate_event is not None:
+                        await ws.send_json({
+                            "id": 2,
+                            "type": "subscribe_events",
+                            "event_type": recalculate_event_type,
+                        })
+                        recalc_resp = await ws.receive_json()
+                        if not recalc_resp.get('success'):
+                            logger.warning(
+                                f"WS recalculate event subscription failed: {recalc_resp}"
+                            )
+
                     logger.info(f"Listening for HA event '{event_type}' for manual sync")
                     while not stop_event.is_set():
                         try:
                             msg = await asyncio.wait_for(ws.receive(), timeout=5.0)
-                        except asyncio.TimeoutError:
+                        except TimeoutError:
                             continue
 
                         if msg.type == aiohttp.WSMsgType.TEXT:
                             msg_data = msg.json()
-                            if (
-                                msg_data.get('type') == 'event'
-                                and (msg_data.get('event') or {}).get('event_type') == event_type
-                            ):
-                                logger.info(
-                                    f"Received Home Assistant event '{event_type}' — triggering sync"
-                                )
-                                sync_event.set()
+                            if msg_data.get('type') == 'event':
+                                ev_type = (msg_data.get('event') or {}).get('event_type')
+                                if ev_type == event_type:
+                                    logger.info(
+                                        f"Received Home Assistant event '{event_type}' — triggering sync"
+                                    )
+                                    sync_event.set()
+                                elif (
+                                    recalculate_event is not None
+                                    and ev_type == recalculate_event_type
+                                ):
+                                    logger.info(
+                                        f"Received Home Assistant event '{recalculate_event_type}' "
+                                        "— triggering offline cost recalculation"
+                                    )
+                                    recalculate_event.set()
                         elif msg.type in (
                             aiohttp.WSMsgType.CLOSED,
                             aiohttp.WSMsgType.CLOSING,
@@ -734,7 +961,7 @@ class HomeAssistantIntegration:
                 break
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=reconnect_delay)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 continue
 
     # ─── External Recorder Statistics ─────────────────────────────────────────
@@ -765,10 +992,11 @@ class HomeAssistantIntegration:
         """
         stat_ids = [cfg['statistic_id'] for cfg in STATISTIC_CONFIG.values()]
         base_sums = {sid: 0.0 for sid in stat_ids}
+        found_ids: set[str] = set()
         msg_id = msg_id_start
 
         for lookback_days, period in ((30, 'hour'), (3650, 'day')):
-            missing_ids = [sid for sid, val in base_sums.items() if val == 0.0]
+            missing_ids = [sid for sid in stat_ids if sid not in found_ids]
             if not missing_ids:
                 break
 
@@ -795,6 +1023,7 @@ class HomeAssistantIntegration:
                         valid_rows.append(row)
                 if valid_rows:
                     base_sums[sid] = float(valid_rows[-1].get('sum') or 0.0)
+                    found_ids.add(sid)
 
         return base_sums, msg_id
 
@@ -833,6 +1062,7 @@ class HomeAssistantIntegration:
         day_record: dict,
         tariff_high_rate: float = 0.0,
         tariff_low_rate: float = 0.0,
+        tariff_history: list[tuple[date, float, float]] | None = None,
     ) -> bool:
         """
         Import a single day's data into HA external statistics, continuing
@@ -846,6 +1076,7 @@ class HomeAssistantIntegration:
             reset_sums=False,
             tariff_high_rate=tariff_high_rate,
             tariff_low_rate=tariff_low_rate,
+            tariff_history=tariff_history,
         )
 
     async def import_historical_statistics(
@@ -854,6 +1085,7 @@ class HomeAssistantIntegration:
         reset_sums: bool = True,
         tariff_high_rate: float = 0.0,
         tariff_low_rate: float = 0.0,
+        tariff_history: list[tuple[date, float, float]] | None = None,
     ) -> bool:
         """
         Import one or more days into HA external recorder statistics.
@@ -901,6 +1133,7 @@ class HomeAssistantIntegration:
                         base_sum=base_sum,
                         tariff_high_rate=tariff_high_rate,
                         tariff_low_rate=tariff_low_rate,
+                        tariff_history=tariff_history,
                     )
                     metadata = self._build_metadata(field)
 
@@ -922,3 +1155,120 @@ class HomeAssistantIntegration:
             return False
 
         return all_ok
+
+    async def recalculate_cost_statistics(
+        self,
+        default_high_rate: float,
+        default_low_rate: float,
+        tariff_history: list[tuple[date, float, float]] | None = None,
+        start_date: date | None = None,
+    ) -> bool:
+        """
+        Recalculate `zsdis_diportal:cost_vt`, `cost_nt`, and `cost_total` offline
+        directly from existing hourly `consumption_vt` and `consumption_nt` statistics
+        stored in Home Assistant Recorder — zero calls to diportal.sk or 2Captcha.
+        """
+        if not self.token:
+            return False
+
+        vt_sid = STATISTIC_CONFIG['vt_kwh']['statistic_id']
+        nt_sid = STATISTIC_CONFIG['nt_kwh']['statistic_id']
+        now_utc = datetime.now(tz=UTC)
+        start_utc = (
+            _day_start_utc(str(start_date))
+            if start_date is not None
+            else now_utc - timedelta(days=3650)
+        )
+        tz = get_slovak_tz()
+
+        try:
+            session = await self._get_session()
+            async with session.ws_connect(HA_WS_URL) as ws:
+                await ws.receive_json()
+                await ws.send_json({"type": "auth", "access_token": self.token})
+                msg = await ws.receive_json()
+                if msg.get('type') != 'auth_ok':
+                    logger.error(f"WS auth failed for offline cost recalculation: {msg}")
+                    return False
+
+                msg_id = 1
+                await ws.send_json({
+                    'id': msg_id,
+                    'type': 'recorder/statistics_during_period',
+                    'start_time': start_utc.isoformat(),
+                    'end_time': now_utc.isoformat(),
+                    'statistic_ids': [vt_sid, nt_sid],
+                    'period': 'hour',
+                    'types': ['change'],
+                })
+                msg_id += 1
+                resp = await ws.receive_json()
+                result = resp.get('result') or {}
+
+                vt_by_ts: dict[datetime, float] = {}
+                for row in result.get(vt_sid) or []:
+                    dt = _parse_stat_start_utc(row.get('start'))
+                    if dt is not None:
+                        vt_by_ts[dt] = float(row.get('change') or 0.0)
+
+                nt_by_ts: dict[datetime, float] = {}
+                for row in result.get(nt_sid) or []:
+                    dt = _parse_stat_start_utc(row.get('start'))
+                    if dt is not None:
+                        nt_by_ts[dt] = float(row.get('change') or 0.0)
+
+                all_timestamps = sorted(set(vt_by_ts) | set(nt_by_ts))
+                if not all_timestamps:
+                    logger.warning(
+                        "Offline cost recalculation: no hourly consumption_vt/consumption_nt "
+                        "statistics found in Recorder."
+                    )
+                    return False
+
+                stats_by_field: dict[str, list[dict]] = {
+                    'cost_vt': [],
+                    'cost_nt': [],
+                    'cost_total': [],
+                }
+                sums = {'cost_vt': 0.0, 'cost_nt': 0.0, 'cost_total': 0.0}
+                precision = STATISTIC_CONFIG['cost_total']['precision']
+
+                for utc_dt in all_timestamps:
+                    local_date = utc_dt.astimezone(tz).date()
+                    high_rate, low_rate = resolve_tariff_rates(
+                        local_date, default_high_rate, default_low_rate, tariff_history
+                    )
+                    vt_cost = vt_by_ts.get(utc_dt, 0.0) * high_rate
+                    nt_cost = nt_by_ts.get(utc_dt, 0.0) * low_rate
+                    total_cost = vt_cost + nt_cost
+
+                    for field, val in (
+                        ('cost_vt', vt_cost),
+                        ('cost_nt', nt_cost),
+                        ('cost_total', total_cost),
+                    ):
+                        sums[field] += val
+                        stats_by_field[field].append({
+                            'start': utc_dt.isoformat(),
+                            'sum': round(sums[field], precision),
+                            'state': round(val, precision),
+                        })
+
+                all_ok = True
+                for field in ('cost_vt', 'cost_nt', 'cost_total'):
+                    metadata = self._build_metadata(field)
+                    ok, msg_id = await self._send_stats_chunked(
+                        ws, metadata, stats_by_field[field], msg_id_start=msg_id
+                    )
+                    if not ok:
+                        all_ok = False
+                    else:
+                        logger.info(
+                            f"  Recalculated {metadata['statistic_id']}: "
+                            f"{len(stats_by_field[field])} hourly entries, "
+                            f"total={sums[field]:.{precision}f} EUR"
+                        )
+                return all_ok
+        except Exception as e:
+            logger.error(f"Offline cost recalculation failed: {e}")
+            return False

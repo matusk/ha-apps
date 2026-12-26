@@ -29,6 +29,15 @@ configuration:
   tariff_low_rate:
     name: "Low Tariff Rate (€/kWh)"
     description: "Low tariff (NT) price in €/kWh."
+  tariff_history:
+    name: "Historical Tariff Periods"
+    description: "Optional dated price periods as 'YYYY-MM-DD:VT:NT' (e.g. '2025-01-01:0.18:0.12'). Leave empty to use tariff_high_rate/tariff_low_rate for all dates."
+  recalculate_costs:
+    name: "Recalculate Costs Offline"
+    description: "If enabled, recalculates zsdis_diportal:cost_* statistics locally from existing HA Recorder consumption data without contacting diportal.sk (auto-resets to false)."
+  twocaptcha_low_balance_threshold:
+    name: "2Captcha Low-Balance Warning (USD)"
+    description: "Send a Home Assistant persistent notification when the 2Captcha balance falls below this USD amount (set to 0 to disable)."
   update_hour:
     name: "Update Hour"
     description: "Optional hour of the day (0-23, Bratislava time) to fetch yesterday's data. Leave empty to pick a random hour between 04:00 and 12:00."
