@@ -4,6 +4,13 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref (tag or branch) to build"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -15,6 +22,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Read add-on version
         id: meta
@@ -23,7 +32,7 @@ jobs:
           import re
           from pathlib import Path
           text = Path("zsdis_diportal_client/config.yaml").read_text(encoding="utf-8")
-          m = re.search(r"^version:\s*[\"'\'']?([^\"'\''\r\n]+)", text, re.MULTILINE)
+          m = re.search(r"^version:\s*[\"'\'']?([^\"'\''#\s]+)", text, re.MULTILINE)
           assert m, "version not found in config.yaml"
           print(m.group(1).strip())
           ')

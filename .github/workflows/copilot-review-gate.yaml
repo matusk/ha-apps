@@ -1,0 +1,94 @@
+name: Copilot Review Gate
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions:
+  contents: read
+
+jobs:
+  copilot-review-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Verify Copilot review on current PR commit
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            if (!pr || !pr.head || !pr.head.sha) {
+              core.info("No pull request head SHA in event payload; skipping.");
+              return;
+            }
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const headSha = pr.head.sha;
+            const pullNumber = pr.number;
+            const statusContext = "copilot-review-gate";
+
+            const isReleasePleasePr =
+              typeof pr.head.ref === "string" &&
+              pr.head.ref.startsWith("release-please--") &&
+              pr.user?.login === "github-actions[bot]";
+
+            if (isReleasePleasePr) {
+              await github.rest.repos.createCommitStatus({
+                owner,
+                repo,
+                sha: headSha,
+                state: "success",
+                context: statusContext,
+                description: "Skipped for automated Release Please PR",
+                target_url: pr.html_url
+              });
+              core.info("Bypassed Copilot review gate for automated Release Please PR.");
+              return;
+            }
+
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner,
+              repo,
+              pull_number: pullNumber,
+              per_page: 100
+            });
+
+            const copilotReview = reviews.find(
+              (r) =>
+                (r.user?.login === "copilot-pull-request-reviewer[bot]" ||
+                  r.is_copilot_code_review === true) &&
+                r.commit_id === headSha &&
+                r.state !== "DISMISSED"
+            );
+
+            if (copilotReview) {
+              await github.rest.repos.createCommitStatus({
+                owner,
+                repo,
+                sha: headSha,
+                state: "success",
+                context: statusContext,
+                description: "Copilot reviewed current commit",
+                target_url: copilotReview.html_url || pr.html_url
+              });
+              core.info(`Copilot review found for ${headSha} (review ${copilotReview.id}).`);
+            } else {
+              const description = pr.draft
+                ? "Draft PR — waiting for Copilot review once ready"
+                : "Waiting for Copilot code review on current commit";
+              await github.rest.repos.createCommitStatus({
+                owner,
+                repo,
+                sha: headSha,
+                state: "pending",
+                context: statusContext,
+                description,
+                target_url: pr.html_url
+              });
+              core.info(`No Copilot review yet for ${headSha}; status set to pending.`);
+            }
