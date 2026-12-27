@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/matusk/ha-apps/compare/v0.5.0...v0.5.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **zsdis:** address Copilot PR [#25](https://github.com/matusk/ha-apps/issues/25) review findings ([#26](https://github.com/matusk/ha-apps/issues/26)) ([bd5c1f4](https://github.com/matusk/ha-apps/commit/bd5c1f43510601f1c54a564b8018a2d67e23b492))
+
 ## [0.5.0] - 2026-12-26
 
 ### Added
