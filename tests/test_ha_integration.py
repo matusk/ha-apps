@@ -732,3 +732,162 @@ async def test_disable_recalculate_costs_updates_supervisor_option():
     assert ok is True
     sent = session.post.call_args.kwargs["json"]
     assert sent == {"options": {"recalculate_costs": False, "log_level": "info"}}
+
+
+@pytest.mark.asyncio
+async def test_stats_lock_serializes_import_and_recalculate():
+    ha = HomeAssistantIntegration()
+    ha.token = "dummy"
+
+    active = 0
+    max_active = 0
+    base_result = {
+        cfg["statistic_id"]: [{"start": "2026-01-01T00:00:00+00:00", "sum": 0.0}]
+        for cfg in STATISTIC_CONFIG.values()
+    }
+    recalc_result = {
+        "zsdis_diportal:consumption_vt": [{"start": "2026-01-02T08:00:00+00:00", "change": 1.0}],
+        "zsdis_diportal:consumption_nt": [{"start": "2026-01-02T08:00:00+00:00", "change": 2.0}],
+    }
+
+    def make_ws_ctx(call_idx: int):
+        nonlocal active, max_active
+        ws = MagicMock()
+        ws.send_json = AsyncMock()
+        if call_idx == 1:
+            ws.receive_json = AsyncMock(
+                side_effect=[
+                    {"type": "auth_required"},
+                    {"type": "auth_ok"},
+                    {"id": 1, "result": base_result},
+                    *[{"id": i, "success": True} for i in range(2, 8)],
+                ]
+            )
+        else:
+            ws.receive_json = AsyncMock(
+                side_effect=[
+                    {"type": "auth_required"},
+                    {"type": "auth_ok"},
+                    {"id": 1, "result": recalc_result},
+                    {"id": 2, "success": True},
+                    {"id": 3, "success": True},
+                    {"id": 4, "success": True},
+                ]
+            )
+
+        class _Ctx:
+            async def __aenter__(self_inner):
+                nonlocal active, max_active
+                active += 1
+                max_active = max(max_active, active)
+                await asyncio.sleep(0.03)
+                return ws
+
+            async def __aexit__(self_inner, *_exc):
+                nonlocal active
+                active -= 1
+                return False
+
+        return _Ctx()
+
+    calls = 0
+
+    def ws_connect(_url):
+        nonlocal calls
+        calls += 1
+        return make_ws_ctx(calls)
+
+    session = MagicMock()
+    session.closed = False
+    session.ws_connect = MagicMock(side_effect=ws_connect)
+    ha._session = session
+
+    record = {
+        "date": "2026-01-02",
+        "total_kwh": 3.0,
+        "vt_kwh": 1.0,
+        "nt_kwh": 2.0,
+        "intervals": [
+            {"measuredAt": "09:00:00", "kwh": 1.0, "is_nt": False},
+            {"measuredAt": "12:00:00", "kwh": 2.0, "is_nt": True},
+        ],
+    }
+
+    r1, r2 = await asyncio.gather(
+        ha.import_historical_statistics(
+            [record], reset_sums=False, tariff_high_rate=0.18, tariff_low_rate=0.12
+        ),
+        ha.recalculate_cost_statistics(default_high_rate=0.18, default_low_rate=0.12),
+    )
+    assert r1 is True
+    assert r2 is True
+    assert max_active == 1
+
+
+def test_parse_schedule_blocks_full_day_and_is_nt_active():
+    from zsdis_client import _is_nt_active
+
+    parsed = _parse_schedule_blocks([{"from": "00:00:00", "to": "24:00:00"}])
+    assert parsed == [(time(0, 0), time.max)]
+    assert _is_nt_active(parsed, time(0, 0)) is True
+    assert _is_nt_active(parsed, time(12, 30)) is True
+    assert _is_nt_active(parsed, time(23, 59, 59)) is True
+
+
+def test_build_hourly_stats_autumn_dst_fallback_with_missing_first_slot():
+    # First 02:15 is missing; second 02:15 must still land in 01:00 UTC (fold=1)
+    record = {
+        "date": "2026-10-25",
+        "total_kwh": 8.0,
+        "vt_kwh": 8.0,
+        "nt_kwh": 0.0,
+        "intervals": [
+            {"measuredAt": "02:00:00", "kwh": 1.0, "is_nt": False},  # 00:00 UTC
+            {"measuredAt": "02:30:00", "kwh": 1.0, "is_nt": False},  # 00:00 UTC
+            {"measuredAt": "02:45:00", "kwh": 1.0, "is_nt": False},  # 00:00 UTC
+            {"measuredAt": "02:00:00", "kwh": 1.0, "is_nt": False},  # 01:00 UTC (rollback)
+            {"measuredAt": "02:15:00", "kwh": 1.0, "is_nt": False},  # 01:00 UTC (fold=1)
+            {"measuredAt": "02:30:00", "kwh": 1.0, "is_nt": False},  # 01:00 UTC (fold=1)
+            {"measuredAt": "02:45:00", "kwh": 1.0, "is_nt": False},  # 01:00 UTC (fold=1)
+            {"measuredAt": "03:00:00", "kwh": 1.0, "is_nt": False},  # 02:00 UTC
+        ],
+    }
+    stats = _build_hourly_stats([record], "total_kwh", base_sum=0.0)
+    assert stats == [
+        {"start": "2026-10-25T00:00:00+00:00", "sum": 3.0, "state": 3.0},
+        {"start": "2026-10-25T01:00:00+00:00", "sum": 7.0, "state": 4.0},
+        {"start": "2026-10-25T02:00:00+00:00", "sum": 8.0, "state": 1.0},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_current_month_consumption_empty_and_error():
+    ha = HomeAssistantIntegration()
+    ha.token = "dummy"
+
+    # Empty rows [] -> 0.0 (not None)
+    session_empty, _ = _mock_ws_session([
+        {"type": "auth_required"},
+        {"type": "auth_ok"},
+        {"id": 1, "success": True, "result": {"zsdis_diportal:consumption_total": []}},
+    ])
+    ha._session = session_empty
+    assert await ha.get_current_month_consumption(date(2027, 1, 1)) == 0.0
+
+    # WS error response -> None
+    session_err, _ = _mock_ws_session([
+        {"type": "auth_required"},
+        {"type": "auth_ok"},
+        {"id": 1, "success": False, "error": {"code": "unknown_error"}},
+    ])
+    ha._session = session_err
+    assert await ha.get_current_month_consumption(date(2027, 1, 1)) is None
+
+    # Non-dict result -> None
+    session_bad, _ = _mock_ws_session([
+        {"type": "auth_required"},
+        {"type": "auth_ok"},
+        {"id": 1, "success": True, "result": None},
+    ])
+    ha._session = session_bad
+    assert await ha.get_current_month_consumption(date(2027, 1, 1)) is None

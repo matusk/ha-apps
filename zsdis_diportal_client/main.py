@@ -432,10 +432,11 @@ async def fetch_and_publish_day(
     except Exception as e:
         logger.warning(f"Could not fetch monthly consumption: {e}")
 
+    today_local = _now_local().date()
     current_month_kwh = None
     if stat_ok:
-        current_month_kwh = await ha.get_current_month_consumption(target_date)
-    current_month_label = f"{target_date.year:04d}-{target_date.month:02d}"
+        current_month_kwh = await ha.get_current_month_consumption(today_local)
+    current_month_label = f"{today_local.year:04d}-{today_local.month:02d}"
 
     ok = await ha.publish_energy_sensors(
         date_str=str(target_date),
@@ -562,8 +563,9 @@ async def sync_missing_days(
     except Exception as e:
         logger.warning(f"Could not fetch monthly consumption: {e}")
 
-    current_month_kwh = await ha.get_current_month_consumption(newest_date)
-    current_month_label = f"{newest_date.year:04d}-{newest_date.month:02d}"
+    today_local = _now_local().date()
+    current_month_kwh = await ha.get_current_month_consumption(today_local)
+    current_month_label = f"{today_local.year:04d}-{today_local.month:02d}"
 
     sensors_ok = await ha.publish_energy_sensors(
         date_str=newest['date'],
@@ -613,12 +615,29 @@ async def sync_missing_days(
     return True
 
 
-def _persist_rejected_credentials(client: ZSDISClient, state: dict | None) -> None:
-    """Persist rejected credential hash to state so restarts don't burn 2Captcha credit."""
-    if state is not None and client.credentials_hash:
-        if state.get('failed_credentials_hash') != client.credentials_hash:
-            state['failed_credentials_hash'] = client.credentials_hash
+def _save_rejected_credentials_hash(cred_hash: str, state: dict | None) -> None:
+    """Persist a rejected credential hash to state so restarts don't burn 2Captcha credit."""
+    if state is not None and cred_hash:
+        if state.get('failed_credentials_hash') != cred_hash:
+            state['failed_credentials_hash'] = cred_hash
             save_state(state)
+
+
+def _persist_rejected_credentials(client: ZSDISClient, state: dict | None) -> None:
+    """Persist rejected credential hash from *client* to state."""
+    _save_rejected_credentials_hash(client.credentials_hash, state)
+
+
+def _clear_rejected_credentials_if_resolved(
+    client: ZSDISClient, state: dict | None
+) -> None:
+    """Clear stored rejected credential hash only when credentials are not rejected."""
+    if (
+        state is not None
+        and getattr(client, 'credentials_rejected', False) is not True
+        and state.pop('failed_credentials_hash', None)
+    ):
+        save_state(state)
 
 
 async def authenticate_with_backoff(
@@ -635,8 +654,7 @@ async def authenticate_with_backoff(
     wasting 2Captcha balance.
     """
     if await client.ensure_authenticated():
-        if state is not None and state.pop('failed_credentials_hash', None):
-            save_state(state)
+        _clear_rejected_credentials_if_resolved(client, state)
         await ha.dismiss_persistent_notification(AUTH_NOTIFICATION_ID)
         return True
 
@@ -674,8 +692,7 @@ async def authenticate_with_backoff(
 
         attempt_idx += 1
         if await client.ensure_authenticated():
-            if state is not None and state.pop('failed_credentials_hash', None):
-                save_state(state)
+            _clear_rejected_credentials_if_resolved(client, state)
             await ha.dismiss_persistent_notification(AUTH_NOTIFICATION_ID)
             return True
 
@@ -1110,6 +1127,7 @@ async def main() -> None:
         delivery_point_id=config.get('delivery_point_id', ''),
         business_partner_id=config.get('business_partner_id', ''),
         failed_credentials_hash=state.get('failed_credentials_hash', ''),
+        on_credentials_rejected=lambda h: _save_rejected_credentials_hash(h, state),
     )
     parser = HDOParser(
         primary_code=config.get('hdo_primary', ''),
@@ -1122,6 +1140,18 @@ async def main() -> None:
     recalculate_now_event = asyncio.Event()
 
     try:
+        # ── Start manual sync / recalculate event listeners early ──
+        sync_listener_task = asyncio.create_task(
+            ha.listen_for_sync_events(
+                sync_now_event,
+                stop_event,
+                recalculate_event=recalculate_now_event,
+            )
+        )
+        recalc_watcher_task = asyncio.create_task(
+            recalculate_costs_watcher(ha, config, recalculate_now_event, stop_event)
+        )
+
         # ── Offline Cost Recalculation (no portal login needed) ──
         if config.get('recalculate_costs', False):
             logger.info("RECALCULATE COSTS enabled — recalculating cost_* statistics offline...")
@@ -1133,9 +1163,9 @@ async def main() -> None:
             )
             if ok_recalc:
                 logger.info("Offline cost recalculation complete.")
+                await ha.disable_recalculate_costs()
             else:
                 logger.error("Offline cost recalculation failed.")
-            await ha.disable_recalculate_costs()
 
         # ── Force Re-import ──
         if config.get('force_reimport', False):
@@ -1208,19 +1238,9 @@ async def main() -> None:
                 stop_event=stop_event,
             )
 
-        # ── Start background watchdog & manual sync / recalculate event listeners ──
+        # ── Start background watchdog ──
         watchdog_task = asyncio.create_task(
             tariff_and_sensor_watchdog(ha, parser, config, state, stop_event)
-        )
-        sync_listener_task = asyncio.create_task(
-            ha.listen_for_sync_events(
-                sync_now_event,
-                stop_event,
-                recalculate_event=recalculate_now_event,
-            )
-        )
-        recalc_watcher_task = asyncio.create_task(
-            recalculate_costs_watcher(ha, config, recalculate_now_event, stop_event)
         )
 
         # ── Main loop: run once daily at update_hour (configurable minute) ──
@@ -1276,8 +1296,7 @@ async def main() -> None:
                         if attempt < max_retries:
                             await _sleep_interruptible(retry_delay_seconds, stop_event)
                         continue
-                    if state.pop('failed_credentials_hash', None):
-                        save_state(state)
+                    _clear_rejected_credentials_if_resolved(client, state)
                     await ha.dismiss_persistent_notification(AUTH_NOTIFICATION_ID)
 
                 auth_failed_final = False

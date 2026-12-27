@@ -275,6 +275,36 @@ async def test_perform_auto_login_marks_credentials_rejected_on_401():
 
 
 @pytest.mark.asyncio
+async def test_perform_auto_login_invokes_on_credentials_rejected_callback():
+    rejected_hashes: list[str] = []
+    client = ZSDISClient(
+        twocaptcha_api_key="test-key",
+        portal_username="user@example.com",
+        portal_password="wrong-pass",
+        on_credentials_rejected=rejected_hashes.append,
+    )
+    client._solve_captcha = AsyncMock(return_value="valid-captcha-token")
+
+    login_resp = MagicMock()
+    login_resp.status = 401
+    login_resp.text = AsyncMock(return_value='{"error": "Invalid credentials"}')
+    login_resp.__aenter__ = AsyncMock(return_value=login_resp)
+    login_resp.__aexit__ = AsyncMock(return_value=False)
+
+    login_session = MagicMock()
+    login_session.post = MagicMock(return_value=login_resp)
+    login_session.__aenter__ = AsyncMock(return_value=login_session)
+    login_session.__aexit__ = AsyncMock(return_value=False)
+
+    with patch("zsdis_client.aiohttp.ClientSession", return_value=login_session):
+        ok = await client._perform_auto_login()
+
+    assert ok is False
+    assert client.credentials_rejected is True
+    assert rejected_hashes == [client.credentials_hash]
+
+
+@pytest.mark.asyncio
 async def test_dynamic_recaptcha_sitekey_discovery_and_fallback():
     client = ZSDISClient()
     new_key = "6L" + "A" * 38

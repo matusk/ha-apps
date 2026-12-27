@@ -137,8 +137,12 @@ def _parse_schedule_blocks(blocks: list[dict]) -> list[tuple[time, time]]:
             start_parts = [int(p) for p in raw_from.split(':')]
             start_t = time(start_parts[0], start_parts[1])
             if raw_to.startswith('24:00'):
-                end_t = time(0, 0)
-                ends_at_midnight = True
+                if start_t == time(0, 0):
+                    end_t = time.max
+                    ends_at_midnight = False
+                else:
+                    end_t = time(0, 0)
+                    ends_at_midnight = True
             else:
                 end_parts = [int(p) for p in raw_to.split(':')]
                 end_t = time(end_parts[0], end_parts[1])
@@ -151,7 +155,11 @@ def _parse_schedule_blocks(blocks: list[dict]) -> list[tuple[time, time]]:
         return []
 
     midnight_start_idx = next(
-        (i for i, (s, e, end_mid) in enumerate(raw_pairs) if s == time(0, 0) and not end_mid),
+        (
+            i
+            for i, (s, e, end_mid) in enumerate(raw_pairs)
+            if s == time(0, 0) and e != time.max and not end_mid
+        ),
         None,
     )
     midnight_end_idx = next(
@@ -316,7 +324,8 @@ def _build_hourly_stats(
             utc_hourly_sums[utc_start] = utc_hourly_sums.get(utc_start, 0.0) + val
             continue
 
-        seen_slots: set[tuple[int, int]] = set()
+        prev_slot: tuple[int, int] | None = None
+        repeated_hour: int | None = None
         for iv in intervals:
             kwh = float(iv.get('kwh', 0) or 0)
             is_nt = bool(iv.get('is_nt', False))
@@ -334,8 +343,12 @@ def _build_hourly_stats(
                 minute_int = 0
 
             slot_key = (hour_int, minute_int)
-            fold = 1 if slot_key in seen_slots else 0
-            seen_slots.add(slot_key)
+            if repeated_hour is not None and hour_int != repeated_hour:
+                repeated_hour = None
+            if prev_slot is not None and slot_key <= prev_slot:
+                repeated_hour = hour_int
+            fold = 1 if repeated_hour == hour_int else 0
+            prev_slot = slot_key
 
             utc_start = _local_hour_to_utc(date_str, hour_int, fold=fold)
             utc_hourly_sums[utc_start] = utc_hourly_sums.get(utc_start, 0.0) + val
@@ -362,6 +375,7 @@ class HomeAssistantIntegration:
         if not self.token:
             logger.warning("SUPERVISOR_TOKEN not set — HA API calls will fail")
         self._session: aiohttp.ClientSession | None = None
+        self._stats_lock = asyncio.Lock()
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -668,9 +682,12 @@ class HomeAssistantIntegration:
                     'types': ['change'],
                 })
                 resp = await ws.receive_json()
-                rows = (resp.get('result') or {}).get(sid) or []
-                if not rows:
+                if resp.get('success') is False or not isinstance(resp.get('result'), dict):
+                    logger.warning(f"Failed to query MTD stats: {resp}")
                     return None
+                rows = resp['result'].get(sid) or []
+                if not rows:
+                    return 0.0
                 total = sum(float(r.get('change') or 0.0) for r in rows)
                 return round(total, 3)
         except Exception as e:
@@ -1098,63 +1115,64 @@ class HomeAssistantIntegration:
         if not daily_records or not self.token:
             return True
 
-        sorted_records = sorted(daily_records, key=lambda r: r['date'])
-        earliest_utc = _day_start_utc(sorted_records[0]['date'])
-        all_ok = True
+        async with self._stats_lock:
+            sorted_records = sorted(daily_records, key=lambda r: r['date'])
+            earliest_utc = _day_start_utc(sorted_records[0]['date'])
+            all_ok = True
 
-        try:
-            session = await self._get_session()
-            async with session.ws_connect(HA_WS_URL) as ws:
-                await ws.receive_json()
-                await ws.send_json({"type": "auth", "access_token": self.token})
-                msg = await ws.receive_json()
-                if msg.get('type') != 'auth_ok':
-                    logger.error(f"WS auth failed for statistics import: {msg}")
-                    return False
+            try:
+                session = await self._get_session()
+                async with session.ws_connect(HA_WS_URL) as ws:
+                    await ws.receive_json()
+                    await ws.send_json({"type": "auth", "access_token": self.token})
+                    msg = await ws.receive_json()
+                    if msg.get('type') != 'auth_ok':
+                        logger.error(f"WS auth failed for statistics import: {msg}")
+                        return False
 
-                msg_id = 1
-                if reset_sums:
-                    base_sums = {
-                        cfg['statistic_id']: 0.0 for cfg in STATISTIC_CONFIG.values()
-                    }
-                else:
-                    base_sums, msg_id = await self._fetch_base_sums_before(
-                        ws, earliest_utc, msg_id_start=msg_id
-                    )
-
-                for field, cfg in STATISTIC_CONFIG.items():
-                    sid = cfg['statistic_id']
-                    unit = cfg['unit']
-                    precision = cfg['precision']
-                    base_sum = base_sums.get(sid, 0.0)
-                    stats = _build_hourly_stats(
-                        sorted_records,
-                        field,
-                        base_sum=base_sum,
-                        tariff_high_rate=tariff_high_rate,
-                        tariff_low_rate=tariff_low_rate,
-                        tariff_history=tariff_history,
-                    )
-                    metadata = self._build_metadata(field)
-
-                    ok, msg_id = await self._send_stats_chunked(
-                        ws, metadata, stats, msg_id_start=msg_id
-                    )
-                    if not ok:
-                        all_ok = False
-                    elif stats:
-                        end_sum = stats[-1]['sum']
-                        delta = round(end_sum - base_sum, precision)
-                        logger.info(
-                            f"  Stats updated: {sid} +{delta:.{precision}f} {unit} "
-                            f"({len(stats)} hourly entries, running total: {end_sum:.{precision}f} {unit})"
+                    msg_id = 1
+                    if reset_sums:
+                        base_sums = {
+                            cfg['statistic_id']: 0.0 for cfg in STATISTIC_CONFIG.values()
+                        }
+                    else:
+                        base_sums, msg_id = await self._fetch_base_sums_before(
+                            ws, earliest_utc, msg_id_start=msg_id
                         )
 
-        except Exception as e:
-            logger.error(f"Error connecting to WS for statistics import: {e}")
-            return False
+                    for field, cfg in STATISTIC_CONFIG.items():
+                        sid = cfg['statistic_id']
+                        unit = cfg['unit']
+                        precision = cfg['precision']
+                        base_sum = base_sums.get(sid, 0.0)
+                        stats = _build_hourly_stats(
+                            sorted_records,
+                            field,
+                            base_sum=base_sum,
+                            tariff_high_rate=tariff_high_rate,
+                            tariff_low_rate=tariff_low_rate,
+                            tariff_history=tariff_history,
+                        )
+                        metadata = self._build_metadata(field)
 
-        return all_ok
+                        ok, msg_id = await self._send_stats_chunked(
+                            ws, metadata, stats, msg_id_start=msg_id
+                        )
+                        if not ok:
+                            all_ok = False
+                        elif stats:
+                            end_sum = stats[-1]['sum']
+                            delta = round(end_sum - base_sum, precision)
+                            logger.info(
+                                f"  Stats updated: {sid} +{delta:.{precision}f} {unit} "
+                                f"({len(stats)} hourly entries, running total: {end_sum:.{precision}f} {unit})"
+                            )
+
+            except Exception as e:
+                logger.error(f"Error connecting to WS for statistics import: {e}")
+                return False
+
+            return all_ok
 
     async def recalculate_cost_statistics(
         self,
@@ -1171,104 +1189,105 @@ class HomeAssistantIntegration:
         if not self.token:
             return False
 
-        vt_sid = STATISTIC_CONFIG['vt_kwh']['statistic_id']
-        nt_sid = STATISTIC_CONFIG['nt_kwh']['statistic_id']
-        now_utc = datetime.now(tz=UTC)
-        start_utc = (
-            _day_start_utc(str(start_date))
-            if start_date is not None
-            else now_utc - timedelta(days=3650)
-        )
-        tz = get_slovak_tz()
+        async with self._stats_lock:
+            vt_sid = STATISTIC_CONFIG['vt_kwh']['statistic_id']
+            nt_sid = STATISTIC_CONFIG['nt_kwh']['statistic_id']
+            now_utc = datetime.now(tz=UTC)
+            start_utc = (
+                _day_start_utc(str(start_date))
+                if start_date is not None
+                else now_utc - timedelta(days=3650)
+            )
+            tz = get_slovak_tz()
 
-        try:
-            session = await self._get_session()
-            async with session.ws_connect(HA_WS_URL) as ws:
-                await ws.receive_json()
-                await ws.send_json({"type": "auth", "access_token": self.token})
-                msg = await ws.receive_json()
-                if msg.get('type') != 'auth_ok':
-                    logger.error(f"WS auth failed for offline cost recalculation: {msg}")
-                    return False
+            try:
+                session = await self._get_session()
+                async with session.ws_connect(HA_WS_URL) as ws:
+                    await ws.receive_json()
+                    await ws.send_json({"type": "auth", "access_token": self.token})
+                    msg = await ws.receive_json()
+                    if msg.get('type') != 'auth_ok':
+                        logger.error(f"WS auth failed for offline cost recalculation: {msg}")
+                        return False
 
-                msg_id = 1
-                await ws.send_json({
-                    'id': msg_id,
-                    'type': 'recorder/statistics_during_period',
-                    'start_time': start_utc.isoformat(),
-                    'end_time': now_utc.isoformat(),
-                    'statistic_ids': [vt_sid, nt_sid],
-                    'period': 'hour',
-                    'types': ['change'],
-                })
-                msg_id += 1
-                resp = await ws.receive_json()
-                result = resp.get('result') or {}
+                    msg_id = 1
+                    await ws.send_json({
+                        'id': msg_id,
+                        'type': 'recorder/statistics_during_period',
+                        'start_time': start_utc.isoformat(),
+                        'end_time': now_utc.isoformat(),
+                        'statistic_ids': [vt_sid, nt_sid],
+                        'period': 'hour',
+                        'types': ['change'],
+                    })
+                    msg_id += 1
+                    resp = await ws.receive_json()
+                    result = resp.get('result') or {}
 
-                vt_by_ts: dict[datetime, float] = {}
-                for row in result.get(vt_sid) or []:
-                    dt = _parse_stat_start_utc(row.get('start'))
-                    if dt is not None:
-                        vt_by_ts[dt] = float(row.get('change') or 0.0)
+                    vt_by_ts: dict[datetime, float] = {}
+                    for row in result.get(vt_sid) or []:
+                        dt = _parse_stat_start_utc(row.get('start'))
+                        if dt is not None:
+                            vt_by_ts[dt] = float(row.get('change') or 0.0)
 
-                nt_by_ts: dict[datetime, float] = {}
-                for row in result.get(nt_sid) or []:
-                    dt = _parse_stat_start_utc(row.get('start'))
-                    if dt is not None:
-                        nt_by_ts[dt] = float(row.get('change') or 0.0)
+                    nt_by_ts: dict[datetime, float] = {}
+                    for row in result.get(nt_sid) or []:
+                        dt = _parse_stat_start_utc(row.get('start'))
+                        if dt is not None:
+                            nt_by_ts[dt] = float(row.get('change') or 0.0)
 
-                all_timestamps = sorted(set(vt_by_ts) | set(nt_by_ts))
-                if not all_timestamps:
-                    logger.warning(
-                        "Offline cost recalculation: no hourly consumption_vt/consumption_nt "
-                        "statistics found in Recorder."
-                    )
-                    return False
-
-                stats_by_field: dict[str, list[dict]] = {
-                    'cost_vt': [],
-                    'cost_nt': [],
-                    'cost_total': [],
-                }
-                sums = {'cost_vt': 0.0, 'cost_nt': 0.0, 'cost_total': 0.0}
-                precision = STATISTIC_CONFIG['cost_total']['precision']
-
-                for utc_dt in all_timestamps:
-                    local_date = utc_dt.astimezone(tz).date()
-                    high_rate, low_rate = resolve_tariff_rates(
-                        local_date, default_high_rate, default_low_rate, tariff_history
-                    )
-                    vt_cost = vt_by_ts.get(utc_dt, 0.0) * high_rate
-                    nt_cost = nt_by_ts.get(utc_dt, 0.0) * low_rate
-                    total_cost = vt_cost + nt_cost
-
-                    for field, val in (
-                        ('cost_vt', vt_cost),
-                        ('cost_nt', nt_cost),
-                        ('cost_total', total_cost),
-                    ):
-                        sums[field] += val
-                        stats_by_field[field].append({
-                            'start': utc_dt.isoformat(),
-                            'sum': round(sums[field], precision),
-                            'state': round(val, precision),
-                        })
-
-                all_ok = True
-                for field in ('cost_vt', 'cost_nt', 'cost_total'):
-                    metadata = self._build_metadata(field)
-                    ok, msg_id = await self._send_stats_chunked(
-                        ws, metadata, stats_by_field[field], msg_id_start=msg_id
-                    )
-                    if not ok:
-                        all_ok = False
-                    else:
-                        logger.info(
-                            f"  Recalculated {metadata['statistic_id']}: "
-                            f"{len(stats_by_field[field])} hourly entries, "
-                            f"total={sums[field]:.{precision}f} EUR"
+                    all_timestamps = sorted(set(vt_by_ts) | set(nt_by_ts))
+                    if not all_timestamps:
+                        logger.warning(
+                            "Offline cost recalculation: no hourly consumption_vt/consumption_nt "
+                            "statistics found in Recorder."
                         )
-                return all_ok
-        except Exception as e:
-            logger.error(f"Offline cost recalculation failed: {e}")
-            return False
+                        return False
+
+                    stats_by_field: dict[str, list[dict]] = {
+                        'cost_vt': [],
+                        'cost_nt': [],
+                        'cost_total': [],
+                    }
+                    sums = {'cost_vt': 0.0, 'cost_nt': 0.0, 'cost_total': 0.0}
+                    precision = STATISTIC_CONFIG['cost_total']['precision']
+
+                    for utc_dt in all_timestamps:
+                        local_date = utc_dt.astimezone(tz).date()
+                        high_rate, low_rate = resolve_tariff_rates(
+                            local_date, default_high_rate, default_low_rate, tariff_history
+                        )
+                        vt_cost = vt_by_ts.get(utc_dt, 0.0) * high_rate
+                        nt_cost = nt_by_ts.get(utc_dt, 0.0) * low_rate
+                        total_cost = vt_cost + nt_cost
+
+                        for field, val in (
+                            ('cost_vt', vt_cost),
+                            ('cost_nt', nt_cost),
+                            ('cost_total', total_cost),
+                        ):
+                            sums[field] += val
+                            stats_by_field[field].append({
+                                'start': utc_dt.isoformat(),
+                                'sum': round(sums[field], precision),
+                                'state': round(val, precision),
+                            })
+
+                    all_ok = True
+                    for field in ('cost_vt', 'cost_nt', 'cost_total'):
+                        metadata = self._build_metadata(field)
+                        ok, msg_id = await self._send_stats_chunked(
+                            ws, metadata, stats_by_field[field], msg_id_start=msg_id
+                        )
+                        if not ok:
+                            all_ok = False
+                        else:
+                            logger.info(
+                                f"  Recalculated {metadata['statistic_id']}: "
+                                f"{len(stats_by_field[field])} hourly entries, "
+                                f"total={sums[field]:.{precision}f} EUR"
+                            )
+                    return all_ok
+            except Exception as e:
+                logger.error(f"Offline cost recalculation failed: {e}")
+                return False
