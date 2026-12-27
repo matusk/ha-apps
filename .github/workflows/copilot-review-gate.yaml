@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: copilot-review-gate
+  cancel-in-progress: false
+
 jobs:
   copilot-review-gate:
     runs-on: ubuntu-latest
@@ -101,16 +105,19 @@ jobs:
               core.info(`Updated PR #${pullNumber} (${headSha}): ${statusContext}=${desiredState}.`);
             }
 
-            if (context.eventName === "pull_request_target") {
-              await evaluatePr(context.payload.pull_request);
-            } else {
-              const openPrs = await github.paginate(github.rest.pulls.list, {
-                owner,
-                repo,
-                state: "open",
-                per_page: 100
-              });
-              for (const pr of openPrs) {
-                await evaluatePr(pr);
+            const openPrs = await github.paginate(github.rest.pulls.list, {
+              owner,
+              repo,
+              state: "open",
+              per_page: 100
+            });
+            const prsByNumber = new Map(openPrs.map((pr) => [pr.number, pr]));
+            if (context.eventName === "pull_request_target" && context.payload.pull_request?.number) {
+              const eventPr = context.payload.pull_request;
+              if (!prsByNumber.has(eventPr.number)) {
+                prsByNumber.set(eventPr.number, eventPr);
               }
+            }
+            for (const pr of prsByNumber.values()) {
+              await evaluatePr(pr);
             }
