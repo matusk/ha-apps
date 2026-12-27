@@ -1,0 +1,123 @@
+name: Copilot Review Gate
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: ["Copilot Review Signal"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: copilot-review-gate
+  cancel-in-progress: false
+
+jobs:
+  copilot-review-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Verify Copilot review on current PR commit
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const statusContext = "copilot-review-gate";
+
+            async function evaluatePr(pr) {
+              if (!pr || !pr.head || !pr.head.sha) {
+                return;
+              }
+              const headSha = pr.head.sha;
+              const pullNumber = pr.number;
+
+              const isReleasePleasePr =
+                typeof pr.head.ref === "string" &&
+                pr.head.ref.startsWith("release-please--") &&
+                pr.user?.login === "github-actions[bot]";
+
+              let desiredState;
+              let desiredDescription;
+              let targetUrl = pr.html_url;
+
+              if (isReleasePleasePr) {
+                desiredState = "success";
+                desiredDescription = "Skipped for automated Release Please PR";
+              } else {
+                const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                  owner,
+                  repo,
+                  pull_number: pullNumber,
+                  per_page: 100
+                });
+
+                const copilotReview = reviews.find(
+                  (r) =>
+                    (r.user?.login === "copilot-pull-request-reviewer[bot]" ||
+                      r.is_copilot_code_review === true) &&
+                    r.commit_id === headSha &&
+                    r.state !== "DISMISSED"
+                );
+
+                if (copilotReview) {
+                  desiredState = "success";
+                  desiredDescription = "Copilot reviewed current commit";
+                  targetUrl = copilotReview.html_url || pr.html_url;
+                } else {
+                  desiredState = "pending";
+                  desiredDescription = pr.draft
+                    ? "Draft PR — waiting for Copilot review once ready"
+                    : "Waiting for Copilot code review on current commit";
+                }
+              }
+
+              const combined = await github.rest.repos.getCombinedStatusForRef({
+                owner,
+                repo,
+                ref: headSha
+              });
+              const existing = (combined.data.statuses || []).find(
+                (s) => s.context === statusContext
+              );
+              if (
+                existing &&
+                existing.state === desiredState &&
+                existing.description === desiredDescription
+              ) {
+                core.info(`PR #${pullNumber} (${headSha}) already ${statusContext}=${desiredState}.`);
+                return;
+              }
+
+              await github.rest.repos.createCommitStatus({
+                owner,
+                repo,
+                sha: headSha,
+                state: desiredState,
+                context: statusContext,
+                description: desiredDescription,
+                target_url: targetUrl
+              });
+              core.info(`Updated PR #${pullNumber} (${headSha}): ${statusContext}=${desiredState}.`);
+            }
+
+            const openPrs = await github.paginate(github.rest.pulls.list, {
+              owner,
+              repo,
+              state: "open",
+              per_page: 100
+            });
+            const prsByNumber = new Map(openPrs.map((pr) => [pr.number, pr]));
+            if (context.eventName === "pull_request_target" && context.payload.pull_request?.number) {
+              const eventPr = context.payload.pull_request;
+              if (!prsByNumber.has(eventPr.number)) {
+                prsByNumber.set(eventPr.number, eventPr);
+              }
+            }
+            for (const pr of prsByNumber.values()) {
+              await evaluatePr(pr);
+            }
