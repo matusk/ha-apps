@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
@@ -87,6 +88,7 @@ class ZSDISClient:
         business_role_id: str = "KZ",
         source: str = "KOC",
         failed_credentials_hash: str = "",
+        on_credentials_rejected: Callable[[str], None] | None = None,
     ):
         self.cookie_string = (cookie_string or "").strip()
         self.twocaptcha_api_key = (twocaptcha_api_key or "").strip()
@@ -115,6 +117,7 @@ class ZSDISClient:
         self.saved_hash: str | None = None
         self._cached_site_key: str | None = None
         self._session: aiohttp.ClientSession | None = None
+        self._on_credentials_rejected = on_credentials_rejected
 
     def set_ids(
         self,
@@ -493,6 +496,13 @@ class ZSDISClient:
                         self.last_auth_error = f"HTTP {resp.status}"
                         if resp.status in (400, 401, 403) and 'captcha' not in text.lower():
                             self.credentials_rejected = True
+                            if self._on_credentials_rejected and self.credentials_hash:
+                                try:
+                                    self._on_credentials_rejected(self.credentials_hash)
+                                except Exception as cb_err:
+                                    logger.warning(
+                                        f"Failed to invoke on_credentials_rejected callback: {cb_err}"
+                                    )
                             logger.error(
                                 "Portal rejected the configured credentials — pausing automatic "
                                 "2Captcha retries until portal_username/portal_password change."
@@ -886,7 +896,10 @@ def _is_nt_active(intervals: list, check_time: time) -> bool:
     """Return True if check_time falls within any NT (low tariff) window."""
     for start, end in intervals:
         if start <= end:
-            if start <= check_time < end:
+            if end == time.max:
+                if start <= check_time <= end:
+                    return True
+            elif start <= check_time < end:
                 return True
         else:
             # Overnight interval, e.g. 22:00–06:00

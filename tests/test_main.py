@@ -581,3 +581,129 @@ async def test_update_tariff_sensors_uses_tariff_history_for_current_price():
     ha.publish_tariff_sensors.assert_awaited_once()
     assert ha.publish_tariff_sensors.call_args.kwargs["tariff_high_rate"] == 0.22
     assert ha.publish_tariff_sensors.call_args.kwargs["tariff_low_rate"] == 0.15
+
+
+@pytest.mark.asyncio
+async def test_sync_missing_days_uses_today_local_for_current_month_label(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "STATE_FILE", tmp_path / "state.json")
+    tz = ZoneInfo("Europe/Bratislava")
+    cfg = {"hdo_primary": "259", "tariff_high_rate": 0.18, "tariff_low_rate": 0.12}
+    parser = MagicMock()
+    parser.get_intervals_for_date = MagicMock(return_value=[])
+    state = {"last_imported_date": "2026-12-30", "incomplete_dates": []}
+
+    day_dec31 = {
+        "date": "2026-12-31",
+        "total_kwh": 20.0,
+        "vt_kwh": 5.0,
+        "nt_kwh": 15.0,
+        "interval_count": 96,
+        "is_complete": True,
+        "intervals": [],
+    }
+    client = MagicMock()
+    client.fetch_day = AsyncMock(return_value=day_dec31)
+    client.fetch_monthly_consumption = AsyncMock(return_value=[])
+    ha = MagicMock()
+    ha.import_historical_statistics = AsyncMock(return_value=True)
+    ha.get_current_month_consumption = AsyncMock(return_value=0.0)
+    ha.publish_energy_sensors = AsyncMock(return_value=True)
+
+    with patch("main._now_local", return_value=datetime(2027, 1, 1, 7, 15, tzinfo=tz)):
+        ok = await main.sync_missing_days(
+            client, ha, parser, date(2026, 12, 31), date(2026, 12, 31), cfg, state, []
+        )
+
+    assert ok is True
+    ha.get_current_month_consumption.assert_awaited_once_with(date(2027, 1, 1))
+    assert ha.publish_energy_sensors.call_args.kwargs["current_month_label"] == "2027-01"
+    assert ha.publish_energy_sensors.call_args.kwargs["current_month_kwh"] == 0.0
+    assert state["last_day_data"]["current_month_label"] == "2027-01"
+
+
+@pytest.mark.asyncio
+async def test_authenticate_with_backoff_keeps_failed_hash_when_cookie_auth_succeeds(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(main, "STATE_FILE", tmp_path / "state.json")
+    stop_event = asyncio.Event()
+    ha = MagicMock()
+    ha.dismiss_persistent_notification = AsyncMock(return_value=True)
+
+    # Cookie auth succeeds, but credentials are still rejected -> keep failed_credentials_hash
+    state_rejected = {"failed_credentials_hash": "bad-hash"}
+    client_rejected = MagicMock()
+    client_rejected.ensure_authenticated = AsyncMock(return_value=True)
+    client_rejected.credentials_rejected = True
+
+    ok = await main.authenticate_with_backoff(
+        client_rejected, ha, stop_event, state=state_rejected
+    )
+    assert ok is True
+    assert state_rejected["failed_credentials_hash"] == "bad-hash"
+
+    # When credentials_rejected is False -> clear failed_credentials_hash
+    state_ok = {"failed_credentials_hash": "old-hash"}
+    client_ok = MagicMock()
+    client_ok.ensure_authenticated = AsyncMock(return_value=True)
+    client_ok.credentials_rejected = False
+
+    ok2 = await main.authenticate_with_backoff(client_ok, ha, stop_event, state=state_ok)
+    assert ok2 is True
+    assert "failed_credentials_hash" not in state_ok
+
+
+@pytest.mark.asyncio
+async def test_main_starts_listeners_early_and_keeps_recalc_flag_on_failure(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(main, "STATE_FILE", tmp_path / "state.json")
+    events_order: list[str] = []
+
+    ha = MagicMock()
+    ha.close = AsyncMock()
+    ha.disable_recalculate_costs = AsyncMock(return_value=True)
+
+    async def fake_listener(_sync_ev, stop_ev, recalculate_event=None):
+        events_order.append("listener_started")
+        await stop_ev.wait()
+
+    async def fake_watcher(_ha, _cfg, _recalc_ev, stop_ev):
+        events_order.append("watcher_started")
+        await stop_ev.wait()
+
+    async def fake_recalc(**_kwargs):
+        await asyncio.sleep(0)
+        events_order.append("recalc_ran")
+        return False
+
+    ha.listen_for_sync_events = fake_listener
+    ha.recalculate_cost_statistics = AsyncMock(side_effect=fake_recalc)
+
+    client = MagicMock()
+    client.close = AsyncMock()
+    parser = MagicMock()
+    parser.close = AsyncMock()
+
+    config = {
+        "log_level": "info",
+        "recalculate_costs": True,
+        "tariff_high_rate": 0.18,
+        "tariff_low_rate": 0.12,
+    }
+
+    with (
+        patch("main.load_config", return_value=config),
+        patch("main.load_state", return_value={}),
+        patch("main.HomeAssistantIntegration", return_value=ha),
+        patch("main.ZSDISClient", return_value=client),
+        patch("main.HDOParser", return_value=parser),
+        patch("main.recalculate_costs_watcher", side_effect=fake_watcher),
+        patch("main.authenticate_with_backoff", new=AsyncMock(return_value=False)),
+        patch("main._register_signal_handlers"),
+    ):
+        await main.main()
+
+    assert events_order[0:2] == ["listener_started", "watcher_started"]
+    assert "recalc_ran" in events_order
+    ha.disable_recalculate_costs.assert_not_awaited()
