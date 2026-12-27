@@ -1,0 +1,14 @@
+name: Copilot Review Signal
+
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record review event
+        run: echo "Review event recorded for pull request."

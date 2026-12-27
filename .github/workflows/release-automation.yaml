@@ -1,0 +1,217 @@
+name: Release Automation
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+      release_pr_sha: ${{ steps.find-pr.outputs.release_pr_sha }}
+      release_pr_url: ${{ steps.find-pr.outputs.release_pr_url }}
+      release_pr_number: ${{ steps.find-pr.outputs.release_pr_number }}
+    steps:
+      - name: Run release-please
+        id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+      - name: Check open automated release PR statuses
+        id: find-pr
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const { data: prs } = await github.rest.pulls.list({
+              owner,
+              repo,
+              state: "open",
+              head: `${owner}:release-please--branches--main`,
+              per_page: 10
+            });
+            const pr = prs.find((p) => p.user?.login === "github-actions[bot]");
+            if (!pr) {
+              core.info("No open automated release PR found.");
+              return;
+            }
+            const headSha = pr.head.sha;
+            const combined = await github.rest.repos.getCombinedStatusForRef({
+              owner,
+              repo,
+              ref: headSha
+            });
+            const statuses = combined.data.statuses || [];
+            const required = ["copilot-review-gate", "test-and-validate", "docker-build-check"];
+            const missingOrFailed = required.filter(
+              (ctx) => !statuses.some((s) => s.context === ctx && s.state === "success")
+            );
+            if (missingOrFailed.length === 0) {
+              core.info(`Release PR #${pr.number} (${headSha}) already has all required statuses green.`);
+              return;
+            }
+            core.info(
+              `Release PR #${pr.number} (${headSha}) missing green statuses: ${missingOrFailed.join(", ")}`
+            );
+            core.setOutput("release_pr_sha", headSha);
+            core.setOutput("release_pr_url", pr.html_url);
+            core.setOutput("release_pr_number", String(pr.number));
+
+  validate-release-pr:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_pr_sha != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+    env:
+      RELEASE_PR_SHA: ${{ needs.release-please.outputs.release_pr_sha }}
+      RELEASE_PR_URL: ${{ needs.release-please.outputs.release_pr_url }}
+    steps:
+      - name: Post Copilot review bypass status for release PR
+        uses: actions/github-script@v9
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.RELEASE_PR_SHA,
+              state: "success",
+              context: "copilot-review-gate",
+              description: "Skipped for automated Release Please PR",
+              target_url: process.env.RELEASE_PR_URL
+            });
+
+      - name: Check out release PR commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-please.outputs.release_pr_sha }}
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Validate metadata, lint, and run tests
+        id: validate
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r zsdis_diportal_client/requirements.txt pytest pytest-asyncio pyyaml tzdata ruff
+          python - <<'EOF'
+          import json
+          import re
+          import yaml
+          from pathlib import Path
+
+          repo = json.loads(Path("repository.json").read_text(encoding="utf-8"))
+          assert repo["name"] and repo["url"]
+
+          cfg = yaml.safe_load(Path("zsdis_diportal_client/config.yaml").read_text(encoding="utf-8"))
+          build = yaml.safe_load(Path("zsdis_diportal_client/build.yaml").read_text(encoding="utf-8"))
+          assert set(cfg["arch"]) == set(build["build_from"].keys())
+          assert "armv7" not in cfg["arch"]
+
+          schema_keys = set(cfg["schema"].keys())
+          for lang in ("en", "sk"):
+              tr = yaml.safe_load(Path(f"zsdis_diportal_client/translations/{lang}.yaml").read_text(encoding="utf-8"))
+              tr_keys = set(tr["configuration"].keys())
+              missing = schema_keys - tr_keys
+              assert not missing, f"Missing {lang}.yaml translations: {missing}"
+          for required_file in (
+              Path("SECURITY.md"),
+              Path("CODE_OF_CONDUCT.md"),
+              Path("CONTRIBUTING.md"),
+              Path("zsdis_diportal_client/DOCS.md"),
+              Path("zsdis_diportal_client/icon.png"),
+              Path("zsdis_diportal_client/logo.png"),
+          ):
+              assert required_file.exists(), f"Missing required file: {required_file}"
+
+          forbidden = re.compile(r"CERT_NONE|check_hostname|in\.php|res\.php|has_mean|armv7")
+          addon_dir = Path("zsdis_diportal_client")
+          for ext in ("*.py", "*.yaml", "*.yml", "*.txt", "*.sh", "Dockerfile"):
+              for path in addon_dir.glob(ext):
+                  text = path.read_text(encoding="utf-8")
+                  match = forbidden.search(text)
+                  assert not match, f"Forbidden pattern {match.group(0)!r} found in {path}"
+          print("All metadata, assets, translations, and static security checks PASSED.")
+          EOF
+          ruff check zsdis_diportal_client tests
+          pytest -v
+
+      - name: Post test-and-validate status for release PR
+        if: always()
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const ok = "${{ steps.validate.outcome }}" === "success";
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.RELEASE_PR_SHA,
+              state: ok ? "success" : "failure",
+              context: "test-and-validate",
+              description: ok ? "Validation, lint, and tests passed" : "Validation, lint, or tests failed",
+              target_url: runUrl
+            });
+
+      - name: Set up Docker Buildx
+        if: always()
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build add-on Docker image (amd64 check)
+        id: docker
+        if: always()
+        uses: docker/build-push-action@v7
+        with:
+          context: ./zsdis_diportal_client
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Post docker-build-check status for release PR
+        if: always()
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const ok = "${{ steps.docker.outcome }}" === "success";
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.RELEASE_PR_SHA,
+              state: ok ? "success" : "failure",
+              context: "docker-build-check",
+              description: ok ? "Docker amd64 build succeeded" : "Docker amd64 build failed",
+              target_url: runUrl
+            });
+
+      - name: Fail job if any release PR check failed
+        if: always() && (steps.validate.outcome != 'success' || steps.docker.outcome != 'success')
+        run: exit 1
+
+  publish-addon:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    uses: ./.github/workflows/release.yaml
+    with:
+      ref: ${{ needs.release-please.outputs.tag_name }}
+    permissions:
+      contents: read
+      packages: write
